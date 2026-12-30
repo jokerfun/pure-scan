@@ -11,7 +11,8 @@ import 'package:pure_scan/models/scan_quad.dart';
 import 'package:pure_scan/services/sample_generator.dart';
 
 /// Projects [card] onto a synthetic desk canvas of size [w] x [h] at [targetQuad],
-/// optionally adding rounded corners, uneven lighting gradients, and desk clutter.
+/// optionally adding rounded corners, uneven lighting gradients, desk clutter,
+/// woven cloth micro-texture, and subtle contact shadows along the card perimeter.
 img.Image _renderSyntheticScene({
   required img.Image card,
   required int w,
@@ -21,14 +22,21 @@ img.Image _renderSyntheticScene({
   bool roundedCardCorners = false,
   bool unevenLightingGradient = false,
   bool addDeskClutter = false,
+  bool wovenClothTexture = false,
+  bool addTableclothStains = false,
+  double contactShadowStrength = 0.0,
   int deskNoise = 4,
 }) {
   final rgba = Uint8List(w * h * 4);
   for (var y = 0; y < h; y++) {
     for (var x = 0; x < w; x++) {
       final p = (y * w + x) * 4;
-      final grain =
-          ((math.sin(x * 0.05 + y * 0.03) + math.cos(y * 0.09)) * deskNoise)
+      final grain = wovenClothTexture
+          ? ((math.sin(x * 1.15) * 9.0 +
+                      math.cos(y * 1.15) * 9.0 +
+                      math.sin((x + y) * 0.55) * 5.0)
+                  .round())
+          : ((math.sin(x * 0.05 + y * 0.03) + math.cos(y * 0.09)) * deskNoise)
               .round();
       var r = (deskColor.r + grain).toDouble();
       var g = (deskColor.g + grain).toDouble();
@@ -53,6 +61,30 @@ img.Image _renderSyntheticScene({
     numChannels: 4,
     order: img.ChannelOrder.rgba,
   );
+
+  if (addTableclothStains) {
+    img.fillCircle(
+      scene,
+      x: (w * 0.10).round(),
+      y: (h * 0.44).round(),
+      radius: 9,
+      color: img.ColorRgb8(64, 48, 28),
+    );
+    img.fillCircle(
+      scene,
+      x: (w * 0.42).round(),
+      y: (h * 0.05).round(),
+      radius: 8,
+      color: img.ColorRgb8(72, 54, 32),
+    );
+    img.fillCircle(
+      scene,
+      x: (w * 0.94).round(),
+      y: (h * 0.92).round(),
+      radius: 7,
+      color: img.ColorRgb8(68, 52, 30),
+    );
+  }
 
   if (addDeskClutter) {
     // Dark keyboard bar near top edge & coffee mug coaster in top-left corner.
@@ -109,28 +141,32 @@ img.Image _renderSyntheticScene({
   final ch = card.height;
   final cornerRadius = math.min(cw, ch) * 0.075;
 
-  bool insideRoundedCard(double u, double v) {
-    if (!roundedCardCorners) return true;
-    final dxL = cornerRadius - u;
-    final dxR = u - (cw - 1 - cornerRadius);
-    final dyT = cornerRadius - v;
-    final dyB = v - (ch - 1 - cornerRadius);
-    if (dxL > 0 && dyT > 0) return dxL * dxL + dyT * dyT <= cornerRadius * cornerRadius;
-    if (dxR > 0 && dyT > 0) return dxR * dxR + dyT * dyT <= cornerRadius * cornerRadius;
-    if (dxL > 0 && dyB > 0) return dxL * dxL + dyB * dyB <= cornerRadius * cornerRadius;
-    if (dxR > 0 && dyB > 0) return dxR * dxR + dyB * dyB <= cornerRadius * cornerRadius;
-    return true;
+  double signedDistToCard(double u, double v) {
+    // Negative inside, positive outside (approximate Euclidean distance in card px).
+    if (!roundedCardCorners) {
+      final dx = math.max(-u, u - (cw - 1));
+      final dy = math.max(-v, v - (ch - 1));
+      if (dx > 0 && dy > 0) return math.sqrt(dx * dx + dy * dy);
+      return math.max(dx, dy);
+    }
+    final qx = math.max(cornerRadius - u, math.max(0.0, u - (cw - 1 - cornerRadius)));
+    final qy = math.max(cornerRadius - v, math.max(0.0, v - (ch - 1 - cornerRadius)));
+    if (qx > 0 && qy > 0) {
+      return math.sqrt(qx * qx + qy * qy) - cornerRadius;
+    }
+    final dx = math.max(-u, u - (cw - 1));
+    final dy = math.max(-v, v - (ch - 1));
+    return math.max(dx, dy);
   }
 
   for (var y = 0; y < h; y++) {
     for (var x = 0; x < w; x++) {
       final pt = invH.transform(x.toDouble(), y.toDouble());
-      if (pt.x >= 0 &&
-          pt.x <= cw - 1 &&
-          pt.y >= 0 &&
-          pt.y <= ch - 1 &&
-          insideRoundedCard(pt.x, pt.y)) {
-        final si = (pt.y.floor() * cw + pt.x.floor()) * 4;
+      final sd = signedDistToCard(pt.x, pt.y);
+      final di = (y * w + x) * 4;
+      if (sd <= 0.0) {
+        final si =
+            (pt.y.floor().clamp(0, ch - 1) * cw + pt.x.floor().clamp(0, cw - 1)) * 4;
         var r = cardRgba[si].toDouble();
         var g = cardRgba[si + 1].toDouble();
         var b = cardRgba[si + 2].toDouble();
@@ -140,10 +176,15 @@ img.Image _renderSyntheticScene({
           g *= f;
           b *= f;
         }
-        final di = (y * w + x) * 4;
         sceneRgba[di] = r.round().clamp(0, 255);
         sceneRgba[di + 1] = g.round().clamp(0, 255);
         sceneRgba[di + 2] = b.round().clamp(0, 255);
+      } else if (contactShadowStrength > 0.0 && sd < 6.5) {
+        // Soft natural contact shadow hugging the outer edge of the card/paper.
+        final drop = contactShadowStrength * math.exp(-sd * sd / 7.5);
+        sceneRgba[di] = (sceneRgba[di] - drop).round().clamp(0, 255);
+        sceneRgba[di + 1] = (sceneRgba[di + 1] - drop).round().clamp(0, 255);
+        sceneRgba[di + 2] = (sceneRgba[di + 2] - drop).round().clamp(0, 255);
       }
     }
   }
@@ -288,7 +329,7 @@ void main() {
     });
   });
 
-  group('DocumentEdgeDetector v2 — Real-World Documents & Cards', () {
+  group('DocumentEdgeDetector v3 — Real-World, Card & Similar-Color Scenes', () {
     test('1. Crooked A4 document with diagonal shadow on dark wood desk', () async {
       final sampleBytes =
           await SampleScanGenerator.generateCrookedDocumentSample();
@@ -492,6 +533,253 @@ void main() {
         ),
         maxCornerError: 0.04,
         scenario: 'Sample ID Back',
+      );
+    });
+
+    test('8. Same-color beige bank card (black magstripe + logo) on woven beige tablecloth', () {
+      // Mirrors real-world beige bank card resting on woven beige cloth (ΔLum ≈ 7)
+      // with high-contrast black magnetic stripe, small 95533 rim text, and dark blue logo.
+      final card = img.Image(width: 440, height: 696);
+      img.fill(card, color: img.ColorRgb8(184, 165, 100));
+      // Pitch-black magnetic stripe near right side, leaving a narrow outer beige rim.
+      img.fillRect(card, x1: 318, y1: 0, x2: 396, y2: 695, color: img.ColorRgb8(30, 26, 18));
+      // Narrow right-margin phone/URL text line just outside the magnetic stripe.
+      for (var y = 40; y < 650; y += 28) {
+        img.fillRect(card, x1: 406, y1: y, x2: 416, y2: y + 14, color: img.ColorRgb8(78, 66, 42));
+      }
+      // Left-side dark blue corner logo + vertical printed legal text.
+      img.fillRect(card, x1: 28, y1: 530, x2: 128, y2: 658, color: img.ColorRgb8(28, 52, 102));
+      for (var y = 50; y < 480; y += 22) {
+        img.fillRect(card, x1: 48, y1: y, x2: 120, y2: y + 6, color: img.ColorRgb8(64, 52, 34));
+      }
+      // Center signature strip.
+      img.fillRect(card, x1: 204, y1: 72, x2: 274, y2: 560, color: img.ColorRgb8(202, 190, 142));
+
+      const gt = ScanQuad(
+        topLeft: Point2D(0.19, 0.13),
+        topRight: Point2D(0.88, 0.15),
+        bottomRight: Point2D(0.85, 0.94),
+        bottomLeft: Point2D(0.17, 0.92),
+      );
+      final scene = _renderSyntheticScene(
+        card: card,
+        w: 660,
+        h: 880,
+        targetQuad: gt,
+        deskColor: (r: 177, g: 158, b: 94),
+        roundedCardCorners: true,
+        wovenClothTexture: true,
+        addTableclothStains: true,
+        contactShadowStrength: 10.0,
+      );
+
+      for (final preferCard in [false, true]) {
+        final detected = DocumentEdgeDetector.detect(
+          scene,
+          preferCardRatio: preferCard,
+        );
+        _expectQuadClose(
+          detected,
+          gt,
+          maxCornerError: 0.045,
+          scenario: 'Beige Card on Woven Beige Tablecloth (preferCard=$preferCard)',
+        );
+      }
+    });
+
+    test('9. Smooth off-white ID card with dark header on smooth same-color desk (shadow only)', () {
+      final card = _buildDetailedIdCard(
+        baseColor: (r: 232, g: 230, b: 224),
+        headerColor: (r: 26, g: 78, b: 124),
+        textColor: (r: 42, g: 48, b: 56),
+      );
+      const gt = ScanQuad(
+        topLeft: Point2D(0.18, 0.28),
+        topRight: Point2D(0.82, 0.26),
+        bottomRight: Point2D(0.84, 0.72),
+        bottomLeft: Point2D(0.16, 0.74),
+      );
+      final scene = _renderSyntheticScene(
+        card: card,
+        w: 840,
+        h: 640,
+        targetQuad: gt,
+        deskColor: (r: 224, g: 222, b: 216),
+        deskNoise: 1,
+        roundedCardCorners: true,
+        contactShadowStrength: 16.0,
+      );
+
+      final detected = DocumentEdgeDetector.detect(scene);
+      _expectQuadClose(
+        detected,
+        gt,
+        maxCornerError: 0.045,
+        scenario: 'Smooth Off-White Card on Smooth Off-White Desk',
+      );
+    });
+
+    test('10. Light gray document with dark center table on similar-color woven linen desk', () {
+      final page = img.Image(width: 540, height: 760);
+      img.fill(page, color: img.ColorRgb8(204, 205, 208));
+      // Bold high-contrast dark table in center — must NOT collapse onto this box!
+      img.drawRect(
+        page,
+        x1: 110,
+        y1: 150,
+        x2: 430,
+        y2: 600,
+        color: img.ColorRgb8(30, 34, 40),
+        thickness: 6,
+      );
+      for (var y = 190; y < 580; y += 38) {
+        img.fillRect(
+          page,
+          x1: 130,
+          y1: y,
+          x2: 410,
+          y2: y + 10,
+          color: img.ColorRgb8(42, 46, 54),
+        );
+      }
+
+      const gt = ScanQuad(
+        topLeft: Point2D(0.15, 0.12),
+        topRight: Point2D(0.85, 0.10),
+        bottomRight: Point2D(0.87, 0.89),
+        bottomLeft: Point2D(0.13, 0.91),
+      );
+      final scene = _renderSyntheticScene(
+        card: page,
+        w: 720,
+        h: 960,
+        targetQuad: gt,
+        deskColor: (r: 196, g: 198, b: 201),
+        wovenClothTexture: true,
+        contactShadowStrength: 11.0,
+      );
+
+      final detected = DocumentEdgeDetector.detect(scene);
+      _expectQuadClose(
+        detected,
+        gt,
+        maxCornerError: 0.045,
+        scenario: 'Light Gray Sheet with Dark Inner Table on Gray Linen',
+      );
+    });
+
+    test('11. Dark charcoal bank card with bright white text on matte dark desk', () {
+      final card = img.Image(width: 520, height: 328);
+      img.fill(card, color: img.ColorRgb8(58, 60, 66));
+      img.fillRect(card, x1: 62, y1: 110, x2: 138, y2: 170, color: img.ColorRgb8(216, 182, 74));
+      img.fillRect(card, x1: 54, y1: 206, x2: 458, y2: 230, color: img.ColorRgb8(236, 240, 246));
+      img.fillRect(card, x1: 54, y1: 252, x2: 268, y2: 270, color: img.ColorRgb8(192, 200, 214));
+
+      const gt = ScanQuad(
+        topLeft: Point2D(0.19, 0.29),
+        topRight: Point2D(0.82, 0.26),
+        bottomRight: Point2D(0.84, 0.71),
+        bottomLeft: Point2D(0.17, 0.74),
+      );
+      final scene = _renderSyntheticScene(
+        card: card,
+        w: 840,
+        h: 640,
+        targetQuad: gt,
+        deskColor: (r: 42, g: 44, b: 48),
+        deskNoise: 2,
+        roundedCardCorners: true,
+        contactShadowStrength: 14.0,
+      );
+
+      final detected = DocumentEdgeDetector.detect(scene);
+      _expectQuadClose(
+        detected,
+        gt,
+        maxCornerError: 0.045,
+        scenario: 'Dark Charcoal Card on Dark Desk',
+      );
+    });
+
+    test('12. Identical-color white card (ΔRGB = 0, Δtex = 0) on identical desk (contact shadow only)', () {
+      // Extreme zero-contrast case: blank white card margins have exact same RGB as desk!
+      final card = _buildDetailedIdCard(
+        baseColor: (r: 228, g: 226, b: 220),
+        headerColor: (r: 30, g: 72, b: 120),
+        textColor: (r: 46, g: 50, b: 58),
+      );
+      // Leave clean white border around the header so outer rim is 100% same color as desk.
+      img.fillRect(card, x1: 0, y1: 0, x2: 519, y2: 22, color: img.ColorRgb8(228, 226, 220));
+      img.fillRect(card, x1: 0, y1: 0, x2: 22, y2: 327, color: img.ColorRgb8(228, 226, 220));
+      img.fillRect(card, x1: 497, y1: 0, x2: 519, y2: 327, color: img.ColorRgb8(228, 226, 220));
+
+      const gt = ScanQuad(
+        topLeft: Point2D(0.18, 0.28),
+        topRight: Point2D(0.82, 0.26),
+        bottomRight: Point2D(0.84, 0.72),
+        bottomLeft: Point2D(0.16, 0.74),
+      );
+      final scene = _renderSyntheticScene(
+        card: card,
+        w: 840,
+        h: 640,
+        targetQuad: gt,
+        deskColor: (r: 228, g: 226, b: 220),
+        deskNoise: 0,
+        roundedCardCorners: true,
+        contactShadowStrength: 18.0,
+      );
+
+      final detected = DocumentEdgeDetector.detect(scene);
+      _expectQuadClose(
+        detected,
+        gt,
+        maxCornerError: 0.045,
+        scenario: 'Zero Color-Delta White Card on Identical White Desk',
+      );
+    });
+
+    test('13. Open book spread: dark artwork left + same-color light text margin right on gray desk', () {
+      // Mirrors real-world open illustrated book: left 65% is dark colorful artwork,
+      // right 35% is light gray/off-white paper with printed text matching the desk tone!
+      final spread = img.Image(width: 620, height: 820);
+      img.fill(spread, color: img.ColorRgb8(186, 186, 180));
+      // Left 65% colorful dark illustration (red/brown/dark gray blocks).
+      img.fillRect(spread, x1: 0, y1: 0, x2: 400, y2: 819, color: img.ColorRgb8(118, 52, 34));
+      img.fillRect(spread, x1: 70, y1: 110, x2: 330, y2: 340, color: img.ColorRgb8(42, 38, 34));
+      img.fillRect(spread, x1: 90, y1: 470, x2: 370, y2: 740, color: img.ColorRgb8(58, 44, 36));
+      // Center book spine crease shadow.
+      img.fillRect(spread, x1: 0, y1: 398, x2: 619, y2: 422, color: img.ColorRgb8(72, 68, 64));
+      // Right 35% light-gray paper with printed English story lines.
+      for (var y = 80; y < 350; y += 32) {
+        img.fillRect(spread, x1: 435, y1: y, x2: 565, y2: y + 7, color: img.ColorRgb8(38, 40, 44));
+      }
+      for (var y = 470; y < 740; y += 32) {
+        img.fillRect(spread, x1: 435, y1: y, x2: 565, y2: y + 7, color: img.ColorRgb8(38, 40, 44));
+      }
+
+      const gt = ScanQuad(
+        topLeft: Point2D(0.11, 0.09),
+        topRight: Point2D(0.93, 0.14),
+        bottomRight: Point2D(0.95, 0.93),
+        bottomLeft: Point2D(0.08, 0.95),
+      );
+      final scene = _renderSyntheticScene(
+        card: spread,
+        w: 780,
+        h: 1020,
+        targetQuad: gt,
+        deskColor: (r: 178, g: 178, b: 172),
+        wovenClothTexture: true,
+        contactShadowStrength: 12.0,
+      );
+
+      final detected = DocumentEdgeDetector.detect(scene);
+      _expectQuadClose(
+        detected,
+        gt,
+        maxCornerError: 0.045,
+        scenario: 'Open Illustrated Book Spread with Same-Color Text Margin',
       );
     });
   });

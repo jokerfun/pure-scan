@@ -5,34 +5,35 @@ import 'package:image/image.dart' as img;
 
 import '../models/scan_quad.dart';
 
-/// Multi-strategy on-device automatic 4-corner detector engineered for both
-/// full-page documents AND small / rounded-corner cards (ID cards, bank cards,
-/// business cards) under real mobile lighting and cluttered desks.
+/// Multi-strategy on-device automatic 4-corner detector (v3) engineered for:
+/// - Full-page documents AND small / rounded-corner cards (ID, bank, business cards)
+/// - Similar-color / low-contrast backgrounds (e.g., beige card on woven beige cloth,
+///   white card on smooth off-white desk with faint contact shadow)
+/// - High-contrast internal distractions (black magnetic stripes, dark logos, text columns)
 ///
 /// Pipeline:
-/// 1. Multi-channel RGB + Luminance Sobel gradients + Canny NMS/hysteresis edges.
-/// 2. 4-border interpolated background color model with flood-fill interior hole
-///    filling (prevents portraits, dark headers, chips, or text inside cards from
-///    fragmenting the foreground rectangle).
-/// 3. Four complementary candidate generators:
-///    - (A) Background color-distance segmentation + hole-fill + top components
-///    - (B) Local-illumination-normalized luminance segmentation + hole-fill
-///    - (C) Closed Canny edge-barrier region capture + per-contour fitting
-///    - (D) Gradient-guided Hough transform 4-line rectangle intersection finder
-///    Using BOTH rotating-calipers minimum-area bounding rectangles (ideal for
-///    rounded-corner cards) AND 4-corner convex-hull simplification.
-/// 4. Unified directional edge-alignment & inside/outside color-step scoring.
-/// 5. Sub-pixel IRLS straight-line fitting + exact 4-line corner intersection
-///    (snaps tightly onto the true sharp corners even on rounded cards).
+/// 1. Multi-scale feature extraction:
+///    - Fine 3x3 & coarse 7x7 texture-suppressed RGB + Luminance Sobel gradients
+///    - Local micro-texture smoothness map (`texMap`) & texture gradient (`∇T`)
+///    - Contact-shadow valley map (detects faint thin edge shadows on same-color desks)
+///    - Joint Color + Texture border-background deviation map (`deskDev`)
+///    - Dual-scale Canny edges (fine + coarse low-contrast)
+/// 2. Four complementary candidate generators:
+///    - (A) Joint Color+Texture `deskDev` segmentation + border hole-fill
+///    - (B) Raw & locally-normalized luminance segmentation + border hole-fill
+///    - (C) Closed Canny edge-loop regions (fine & coarse) + per-contour fitting
+///    - (D) Saturated-weight dual-scale Hough transform 4-line rectangle finder
+/// 3. Unified directional physics scorer (directional gradient + texture step +
+///    contact shadow + exterior desk cleanliness + interior foreground presence).
+/// 4. 1D Coherent Outward Parallel-Edge Expansion (recovers outer card/paper sides
+///    when high-contrast internal magnetic stripes or text lines trap an initial edge).
+/// 5. Sub-pixel weighted TLS straight-line fitting + exact 4-line corner intersection.
 class DocumentEdgeDetector {
   const DocumentEdgeDetector._();
 
   static const int _analysisMaxSide = 320;
 
   /// Detects document or card boundaries in [src] and returns a normalized [ScanQuad].
-  ///
-  /// Set [preferCardRatio] when capturing ID/bank/business cards to softly favor
-  /// standard ISO ID-1 (~1.586:1) proportions on ambiguous desks.
   static ScanQuad detect(
     img.Image src, {
     bool preferCardRatio = false,
@@ -50,19 +51,18 @@ class DocumentEdgeDetector {
     final feat = _extractFeatures(small);
     final candidates = <ScanQuad>[];
 
-    // Generator A: 4-border interpolated color-distance segmentation + hole-fill.
-    candidates.addAll(_generateFromColorDistance(feat));
+    // Generator A: Joint Color + Texture-Smoothness deviation segmentation + hole-fill.
+    candidates.addAll(_generateFromDeskDeviation(feat));
 
     // Generator B: Raw & locally-normalized luminance segmentation + hole-fill.
     candidates.addAll(_generateFromLuminance(feat));
 
-    // Generator C: Closed Canny edge-loop interior regions + individual contours.
+    // Generator C: Closed Canny edge-loop regions (fine & coarse low-contrast).
     candidates.addAll(_generateFromCannyRegions(feat));
 
-    // Generator D: Gradient-guided Hough transform 4-line orthogonal rectangles.
+    // Generator D: Saturated-weight dual-scale Hough 4-line rectangles.
     candidates.addAll(_generateFromHoughLines(feat));
 
-    // Deduplicate near-identical candidates and evaluate with directional physics scorer.
     final scored = <_ScoredQuad>[];
     for (final rawQuad in candidates) {
       final q = _normalizeAndValidate(rawQuad);
@@ -79,39 +79,109 @@ class DocumentEdgeDetector {
 
     scored.sort((a, b) => b.score.compareTo(a.score));
 
-    // Refine top 3 distinct candidates with sub-pixel straight-line fitting + intersection,
-    // and pick the overall best refined quad.
+    // Select top 6 distinct finalists for outward side-expansion & line-fit refinement.
     final finalists = <_ScoredQuad>[];
     for (final cand in scored) {
-      final isDup = finalists.any((f) => _quadDistance(f.quad, cand.quad) < 0.035);
+      final isDup =
+          finalists.any((f) => _quadDistance(f.quad, cand.quad) < 0.035);
       if (isDup) continue;
       finalists.add(cand);
-      if (finalists.length >= 3) break;
+      if (finalists.length >= 6) break;
     }
 
-    _ScoredQuad best = finalists.first;
+    // Outward expansion pass: if a finalist clipped inside a magnetic stripe or
+    // text column on a similar-color desk, expand each clipped side outward to
+    // the true coherent card/paper perimeter.
+    final expandedPool = <_ScoredQuad>[...finalists];
     for (final f in finalists) {
+      final expanded = _expandClippedSidesOutward(f.quad, feat);
+      if (expanded != null && _quadDistance(expanded, f.quad) > 0.015) {
+        final expScore =
+            _scoreQuad(expanded, feat, preferCardRatio: preferCardRatio);
+        if (expScore > 0.0) {
+          expandedPool.add(_ScoredQuad(expanded, expScore));
+        }
+      }
+    }
+    expandedPool.sort((a, b) => b.score.compareTo(a.score));
+
+    // Deduplicate top 4 after expansion and apply sub-pixel line-fit corner snapping.
+    final toRefine = <_ScoredQuad>[];
+    for (final c in expandedPool) {
+      if (toRefine.any((r) => _quadDistance(r.quad, c.quad) < 0.025)) continue;
+      toRefine.add(c);
+      if (toRefine.length >= 4) break;
+    }
+
+    final refinedPool = <_ScoredQuad>[];
+    for (final f in toRefine) {
       final refined = _refineQuadByLineFitting(f.quad, feat);
       if (refined != null) {
         final refScore =
             _scoreQuad(refined, feat, preferCardRatio: preferCardRatio);
-        // Prefer refined quad whenever it preserves strong physical alignment
-        // (line fitting eliminates rounded-corner shrinkage).
-        if (refScore >= f.score * 0.94 && refScore > best.score * 0.96) {
-          if (refScore > best.score) {
-            best = _ScoredQuad(refined, refScore);
-          } else if (identical(f, finalists.first)) {
-            best = _ScoredQuad(refined, refScore);
+        if (refScore >= f.score * 0.94) {
+          refinedPool.add(_ScoredQuad(refined, refScore));
+          continue;
+        }
+      }
+      refinedPool.add(f);
+    }
+    refinedPool.sort((a, b) => b.score.compareTo(a.score));
+
+    _ScoredQuad best = refinedPool.first;
+
+    // Outer-Boundary Preference: if a high-scoring valid candidate strictly encloses
+    // a smaller inner high-contrast box (e.g. dark header, magnetic stripe, or printed
+    // table inside a same-color white card/paper), prefer the true physical outer perimeter!
+    final bestArea = best.quad.normalizedArea;
+    for (final cand in [...refinedPool.skip(1), ...expandedPool, ...scored.take(40)]) {
+      if (cand.score < best.score * 0.72) continue;
+      final candArea = cand.quad.normalizedArea;
+      if (candArea > 0.84) continue;
+      final ratio = candArea / math.max(1e-4, bestArea);
+      if (ratio < 1.08 || ratio > 2.35) continue;
+      if (_quadEncloses(cand.quad, best.quad)) {
+        final refinedOuter = _refineQuadByLineFitting(cand.quad, feat);
+        if (refinedOuter != null) {
+          final rScore =
+              _scoreQuad(refinedOuter, feat, preferCardRatio: preferCardRatio);
+          if (rScore >= cand.score * 0.92 &&
+              _quadEncloses(refinedOuter, best.quad)) {
+            best = _ScoredQuad(refinedOuter, rScore);
+            break;
           }
         }
+        best = cand;
+        break;
       }
     }
 
     return best.quad.clamp();
   }
 
+  /// Returns true when all 4 corners of [inner] lie inside (or within a tiny
+  /// tolerance of) the convex quadrilateral [outer].
+  static bool _quadEncloses(ScanQuad outer, ScanQuad inner) {
+    final oc = outer.corners;
+    const eps = 0.014;
+    for (final p in inner.corners) {
+      for (var i = 0; i < 4; i++) {
+        final a = oc[i];
+        final b = oc[(i + 1) % 4];
+        final ex = b.x - a.x;
+        final ey = b.y - a.y;
+        final len = math.sqrt(ex * ex + ey * ey);
+        if (len < 1e-6) return false;
+        // Clockwise in image coords (y down): interior has cross(edge, p-a) >= 0.
+        final signedDist = (ex * (p.y - a.y) - ey * (p.x - a.x)) / len;
+        if (signedDist < -eps) return false;
+      }
+    }
+    return true;
+  }
+
   // ---------------------------------------------------------------------------
-  // Stage 1: Multi-channel Feature Extraction
+  // Stage 1: Multi-Scale Color, Texture-Smoothness & Contact-Shadow Features
   // ---------------------------------------------------------------------------
 
   static _ImageFeatures _extractFeatures(img.Image small) {
@@ -135,31 +205,235 @@ class DocumentEdgeDetector {
       grayRaw[i] = 0.299 * r + 0.587 * g + 0.114 * b;
     }
 
-    // 3x3 Gaussian preserves crisp card edges while reducing camera ISO noise.
+    // Fine scale (3x3 Gaussian): preserves crisp edges on clean surfaces.
     final rBlur = _gaussianBlur3x3(rRaw, w, h);
     final gBlur = _gaussianBlur3x3(gRaw, w, h);
     final bBlur = _gaussianBlur3x3(bRaw, w, h);
     final grayBlur = _gaussianBlur3x3(grayRaw, w, h);
 
-    // Multi-channel color Sobel gradient: picks strongest directional vector across L, R, G, B.
+    // Coarse texture-suppressing scale (double 5x5 box blur ≈ Gaussian σ≈2.2):
+    // averages out woven cloth / wood grain while keeping step card edges intact!
+    final rCoarse = _boxBlur(_boxBlur(rRaw, w, h, 2), w, h, 2);
+    final gCoarse = _boxBlur(_boxBlur(gRaw, w, h, 2), w, h, 2);
+    final bCoarse = _boxBlur(_boxBlur(bRaw, w, h, 2), w, h, 2);
+    final grayCoarse = _boxBlur(_boxBlur(grayRaw, w, h, 2), w, h, 2);
+
+    // Local micro-texture map: high on woven cloth/wood/fabric, near-zero on smooth cards/paper!
+    // Clamping rawTex before 5x5 smoothing prevents high-contrast text/magnetic stripes
+    // from bleeding texture across narrow 3px smooth outer card margins!
+    final grayMed = _boxBlur(grayBlur, w, h, 1);
+    final rawTex = Float32List(n);
+    for (var i = 0; i < n; i++) {
+      final fineHighFreq = (grayRaw[i] - grayBlur[i]).abs();
+      final medHighFreq = (grayBlur[i] - grayMed[i]).abs();
+      rawTex[i] = (2.0 * fineHighFreq + 0.5 * medHighFreq).clamp(0.0, 12.0);
+    }
+    final texMap = _boxBlur(rawTex, w, h, 2);
+
+    // Contact-shadow valley map: detects even razor-thin 1px dark shadow troughs along
+    // flat paper/card edges when card and desk have identical color & smoothness.
+    final localMean9 = _boxBlur(grayBlur, w, h, 4);
+    final shadowValley = Float32List(n);
+    for (var i = 0; i < n; i++) {
+      final dipBlur = localMean9[i] - grayBlur[i];
+      final dipRaw = (localMean9[i] - grayRaw[i]) * 0.82;
+      final dip = math.max(dipBlur, dipRaw);
+      shadowValley[i] = dip > 1.2 ? dip : 0.0;
+    }
+
+    // Fine multi-channel color Sobel gradient.
+    final fineGx = Float32List(n);
+    final fineGy = Float32List(n);
+    final fineMag = Float32List(n);
+    _computeMultiChannelSobel(rBlur, gBlur, bBlur, grayBlur, w, h, fineGx, fineGy, fineMag);
+
+    // Coarse texture-suppressed multi-channel Sobel gradient.
+    final coarseGx = Float32List(n);
+    final coarseGy = Float32List(n);
+    final coarseMag = Float32List(n);
+    _computeMultiChannelSobel(
+      rCoarse,
+      gCoarse,
+      bCoarse,
+      grayCoarse,
+      w,
+      h,
+      coarseGx,
+      coarseGy,
+      coarseMag,
+    );
+
+    // Texture-step Sobel gradient (lights up smooth-card vs woven-tablecloth edges!).
+    final borderTex = _computeBorderTextureStats(texMap, w, h);
+    final texGx = Float32List(n);
+    final texGy = Float32List(n);
+    final texMag = Float32List(n);
+    // Scale texture gradient cleanly when the border desk is actually textured.
+    final texScale = borderTex.median >= 2.2
+        ? (30.0 / math.max(2.0, borderTex.median)).clamp(2.5, 11.0)
+        : 0.0;
+    if (texScale > 0.0) {
+      for (var y = 1; y < h - 1; y++) {
+        final r0 = (y - 1) * w;
+        final r1 = y * w;
+        final r2 = (y + 1) * w;
+        for (var x = 1; x < w - 1; x++) {
+          final idx = r1 + x;
+          final tx = _sobelX(texMap, r0, r1, r2, x) * 0.25 * texScale;
+          final ty = _sobelY(texMap, r0, r1, r2, x) * 0.25 * texScale;
+          texGx[idx] = tx;
+          texGy[idx] = ty;
+          texMag[idx] = math.sqrt(tx * tx + ty * ty);
+        }
+      }
+    }
+
+    // Unified directional gradient combining fine color, coarse texture-suppressed color,
+    // and texture-smoothness transitions.
     final gx = Float32List(n);
     final gy = Float32List(n);
     final gradMag = Float32List(n);
+    final coarsePlusTexGx = Float32List(n);
+    final coarsePlusTexGy = Float32List(n);
+    final coarsePlusTexMag = Float32List(n);
 
+    for (var i = 0; i < n; i++) {
+      // Coarse + texture vector (immune to high-freq cloth weave!).
+      final cm = coarseMag[i] * 1.25;
+      final tm = texMag[i];
+      if (tm > cm) {
+        coarsePlusTexGx[i] = texGx[i];
+        coarsePlusTexGy[i] = texGy[i];
+        coarsePlusTexMag[i] = tm;
+      } else {
+        coarsePlusTexGx[i] = coarseGx[i] * 1.25;
+        coarsePlusTexGy[i] = coarseGy[i] * 1.25;
+        coarsePlusTexMag[i] = cm;
+      }
+
+      // Unified vector chooses the strongest among fine, coarse, and texture edges.
+      final fm = fineMag[i];
+      final ctm = coarsePlusTexMag[i];
+      if (ctm >= fm) {
+        gx[i] = coarsePlusTexGx[i];
+        gy[i] = coarsePlusTexGy[i];
+        gradMag[i] = ctm;
+      } else {
+        gx[i] = fineGx[i];
+        gy[i] = fineGy[i];
+        gradMag[i] = fm;
+      }
+    }
+
+    // Fine Canny edges.
+    final sortedFine = Float32List.fromList(fineMag)..sort();
+    final p75 = sortedFine[(n * 0.75).floor()];
+    final p88 = sortedFine[(n * 0.88).floor()];
+    final p95 = sortedFine[(n * 0.95).floor()];
+    final fineHigh = math.max(11.0, math.min(46.0, p88 * 1.0));
+    final fineLow = math.max(5.0, fineHigh * 0.42);
+    final cannyFine = _cannyEdges(fineGx, fineGy, fineMag, w, h, fineLow, fineHigh);
+
+    // Coarse + Texture low-contrast Canny edges: uses a modest cap so a black magnetic
+    // stripe CANNOT starve subtle beige-on-beige card edges!
+    final sortedCoarse = Float32List.fromList(coarsePlusTexMag)..sort();
+    final cp75 = sortedCoarse[(n * 0.75).floor()];
+    final cp86 = sortedCoarse[(n * 0.86).floor()];
+    final coarseHigh = math.max(6.5, math.min(20.0, cp86 * 0.88));
+    final coarseLow = math.max(3.0, coarseHigh * 0.45);
+    final cannyCoarse = _cannyEdges(
+      coarsePlusTexGx,
+      coarsePlusTexGy,
+      coarsePlusTexMag,
+      w,
+      h,
+      coarseLow,
+      coarseHigh,
+    );
+
+    // 4-border interpolated color distance map.
+    final bgColorDist = _computeBorderBackgroundDistance(rCoarse, gCoarse, bCoarse, w, h);
+
+    // Joint Color + Texture-Smoothness foreground deviation map!
+    // On textured desks (fabric, wood), smooth plastic/paper margins pop out cleanly
+    // even when their RGB color is almost identical to the desk!
+    final deskDev = Float32List(n);
+    final borderHasTexture = borderTex.median >= 2.2;
+    for (var i = 0; i < n; i++) {
+      var d = bgColorDist[i];
+      if (borderHasTexture) {
+        final deficit = borderTex.median - texMap[i];
+        // Only treat pixels noticeably smoother than the border desk as smooth-card evidence.
+        if (deficit > math.max(0.9, borderTex.mad * 1.15)) {
+          final normSmooth =
+              (deficit / math.max(1.5, borderTex.median)) * 88.0;
+          if (normSmooth > d) d = normSmooth;
+        }
+      }
+      deskDev[i] = d.clamp(0.0, 255.0);
+    }
+
+    final deskOtsu = _computeOtsuThreshold(deskDev);
+    final borderDeskNoise = _computeBorderPercentile(deskDev, w, h, 0.80);
+
+    // Illumination-normalized luminance for shadow-heavy paper sheets.
+    final normGray = _computeLocallyNormalizedGray(grayBlur, w, h);
+
+    return _ImageFeatures(
+      w: w,
+      h: h,
+      r: rCoarse,
+      g: gCoarse,
+      b: bCoarse,
+      gray: grayBlur,
+      normGray: normGray,
+      texMap: texMap,
+      borderTexMedian: borderTex.median,
+      borderTexMad: borderTex.mad,
+      shadowValley: shadowValley,
+      gx: gx,
+      gy: gy,
+      gradMag: gradMag,
+      coarseGx: coarsePlusTexGx,
+      coarseGy: coarsePlusTexGy,
+      coarseMag: coarsePlusTexMag,
+      cannyFine: cannyFine,
+      cannyCoarse: cannyCoarse,
+      deskDev: deskDev,
+      bgColorDist: bgColorDist,
+      deskOtsu: deskOtsu,
+      borderDeskNoise: borderDeskNoise,
+      edgeThresh: math.max(6.5, math.min(22.0, (p75 + cp75) * 0.52)),
+      coarseEdgeThresh: math.max(4.5, math.min(14.0, cp75 * 0.85)),
+      strongEdgeScale: math.max(18.0, p95),
+    );
+  }
+
+  static void _computeMultiChannelSobel(
+    Float32List r,
+    Float32List g,
+    Float32List b,
+    Float32List l,
+    int w,
+    int h,
+    Float32List gxOut,
+    Float32List gyOut,
+    Float32List magOut,
+  ) {
     for (var y = 1; y < h - 1; y++) {
       final r0 = (y - 1) * w;
       final r1 = y * w;
       final r2 = (y + 1) * w;
       for (var x = 1; x < w - 1; x++) {
         final idx = r1 + x;
-        final gxL = _sobelX(grayBlur, r0, r1, r2, x);
-        final gyL = _sobelY(grayBlur, r0, r1, r2, x);
+        final gxL = _sobelX(l, r0, r1, r2, x);
+        final gyL = _sobelY(l, r0, r1, r2, x);
         var bestSq = gxL * gxL + gyL * gyL;
         var bestX = gxL;
         var bestY = gyL;
 
-        final gxR = _sobelX(rBlur, r0, r1, r2, x);
-        final gyR = _sobelY(rBlur, r0, r1, r2, x);
+        final gxR = _sobelX(r, r0, r1, r2, x);
+        final gyR = _sobelY(r, r0, r1, r2, x);
         final sqR = (gxR * gxR + gyR * gyR) * 0.92;
         if (sqR > bestSq) {
           bestSq = sqR;
@@ -167,8 +441,8 @@ class DocumentEdgeDetector {
           bestY = gyR;
         }
 
-        final gxG = _sobelX(gBlur, r0, r1, r2, x);
-        final gyG = _sobelY(gBlur, r0, r1, r2, x);
+        final gxG = _sobelX(g, r0, r1, r2, x);
+        final gyG = _sobelY(g, r0, r1, r2, x);
         final sqG = (gxG * gxG + gyG * gyG) * 0.92;
         if (sqG > bestSq) {
           bestSq = sqG;
@@ -176,8 +450,8 @@ class DocumentEdgeDetector {
           bestY = gyG;
         }
 
-        final gxB = _sobelX(bBlur, r0, r1, r2, x);
-        final gyB = _sobelY(bBlur, r0, r1, r2, x);
+        final gxB = _sobelX(b, r0, r1, r2, x);
+        final gyB = _sobelY(b, r0, r1, r2, x);
         final sqB = (gxB * gxB + gyB * gyB) * 0.92;
         if (sqB > bestSq) {
           bestSq = sqB;
@@ -185,49 +459,35 @@ class DocumentEdgeDetector {
           bestY = gyB;
         }
 
-        // Normalize Sobel factor (/4) so magnitude is in [0..~255].
-        gx[idx] = bestX * 0.25;
-        gy[idx] = bestY * 0.25;
-        gradMag[idx] = math.sqrt(bestSq) * 0.25;
+        gxOut[idx] = bestX * 0.25;
+        gyOut[idx] = bestY * 0.25;
+        magOut[idx] = math.sqrt(bestSq) * 0.25;
       }
     }
+  }
 
-    // Adaptive gradient percentiles for Canny & scoring.
-    final sortedGrad = Float32List.fromList(gradMag)..sort();
-    final p75 = sortedGrad[(n * 0.75).floor()];
-    final p88 = sortedGrad[(n * 0.88).floor()];
-    final p95 = sortedGrad[(n * 0.95).floor()];
-    final edgeHigh = math.max(12.0, math.min(52.0, p88 * 1.05));
-    final edgeLow = math.max(5.5, edgeHigh * 0.44);
-
-    final canny = _cannyEdges(gx, gy, gradMag, w, h, edgeLow, edgeHigh);
-
-    // 4-border interpolated background color distance map + direct border desk noise floor.
-    final bgDist = _computeBorderBackgroundDistance(rBlur, gBlur, bBlur, w, h);
-    final bgOtsu = _computeOtsuThreshold(bgDist);
-    final borderBgNoise = _computeBorderBgNoise(bgDist, w, h);
-
-    // Illumination-normalized luminance (removes strong lamp gradients across desks).
-    final normGray = _computeLocallyNormalizedGray(grayBlur, w, h);
-
-    return _ImageFeatures(
-      w: w,
-      h: h,
-      r: rBlur,
-      g: gBlur,
-      b: bBlur,
-      gray: grayBlur,
-      normGray: normGray,
-      gx: gx,
-      gy: gy,
-      gradMag: gradMag,
-      canny: canny,
-      bgDist: bgDist,
-      bgOtsu: bgOtsu,
-      borderBgNoise: borderBgNoise,
-      edgeThresh: math.max(8.5, math.min(28.0, (p75 + p88) * 0.55)),
-      strongEdgeScale: math.max(18.0, p95),
-    );
+  static ({double median, double mad}) _computeBorderTextureStats(
+    Float32List texMap,
+    int w,
+    int h,
+  ) {
+    final mx = math.max(4, (w * 0.045).round());
+    final my = math.max(4, (h * 0.045).round());
+    final vals = <double>[];
+    for (var y = 2; y < h - 2; y++) {
+      final row = y * w;
+      for (var x = 2; x < w - 2; x++) {
+        if (x < mx || x >= w - mx || y < my || y >= h - my) {
+          vals.add(texMap[row + x]);
+        }
+      }
+    }
+    if (vals.isEmpty) return (median: 0.0, mad: 0.5);
+    vals.sort();
+    final med = vals[vals.length ~/ 2];
+    final devs = vals.map((v) => (v - med).abs()).toList()..sort();
+    final mad = devs[devs.length ~/ 2];
+    return (median: med, mad: mad);
   }
 
   static double _sobelX(Float32List c, int r0, int r1, int r2, int x) =>
@@ -246,8 +506,6 @@ class DocumentEdgeDetector {
       2.0 * c[r2 + x] +
       c[r2 + x + 1];
 
-  /// Computes distance of each pixel from a bilinearly interpolated desk color
-  /// estimated from the 4 outer borders of the photo.
   static Float32List _computeBorderBackgroundDistance(
     Float32List r,
     Float32List g,
@@ -284,13 +542,11 @@ class DocumentEdgeDetector {
       return (r: rs[mid], g: gs[mid], b: bs[mid]);
     }
 
-    // 4 corner-strip border medians cleanly model directional lighting gradients on a desk!
     final tl = medianBox(0, 0, marginX * 3, marginY * 3);
     final tr = medianBox(w - marginX * 3, 0, w, marginY * 3);
     final bl = medianBox(0, h - marginY * 3, marginX * 3, h);
     final br = medianBox(w - marginX * 3, h - marginY * 3, w, h);
 
-    // Also compute global border median as a fallback when one corner has clutter.
     final allBorderR = <double>[];
     final allBorderG = <double>[];
     final allBorderB = <double>[];
@@ -313,8 +569,6 @@ class DocumentEdgeDetector {
     final medG = allBorderG[mid];
     final medB = allBorderB[mid];
 
-    // If any corner deviates sharply from the overall border median (e.g., cluttered corner),
-    // pull it back toward the global border median.
     ({double r, double g, double b}) sanitize(({double r, double g, double b}) c) {
       final diff = (c.r - medR).abs() + (c.g - medG).abs() + (c.b - medB).abs();
       if (diff > 95.0) return (r: medR, g: medG, b: medB);
@@ -352,7 +606,6 @@ class DocumentEdgeDetector {
         final dr = r[i] - bgR;
         final dg = g[i] - bgG;
         final db = b[i] - bgB;
-        // Include chromatic opponent differences (R-G, B-Y) so colored cards stand out!
         final dRG = (r[i] - g[i]) - (bgR - bgG);
         final dBY = (b[i] - 0.5 * (r[i] + g[i])) - (bgB - 0.5 * (bgR + bgG));
 
@@ -370,50 +623,26 @@ class DocumentEdgeDetector {
     return dist;
   }
 
-  /// Removes smooth lighting gradients via a large-radius integral-image box filter.
   static Float32List _computeLocallyNormalizedGray(
     Float32List gray,
     int w,
     int h,
   ) {
-    final stride = w + 1;
-    final integral = Float64List(stride * (h + 1));
-    for (var y = 0; y < h; y++) {
-      var rowSum = 0.0;
-      final srcRow = y * w;
-      final dstRow = (y + 1) * stride;
-      final prevRow = y * stride;
-      for (var x = 0; x < w; x++) {
-        rowSum += gray[srcRow + x];
-        integral[dstRow + x + 1] = integral[prevRow + x + 1] + rowSum;
-      }
-    }
-
     final radius = math.max(24, math.min(w, h) ~/ 3);
+    final localMean = _boxBlur(gray, w, h, radius);
     final out = Float32List(w * h);
-    for (var y = 0; y < h; y++) {
-      final y0 = math.max(0, y - radius);
-      final y1 = math.min(h - 1, y + radius);
-      final row = y * w;
-      for (var x = 0; x < w; x++) {
-        final x0 = math.max(0, x - radius);
-        final x1 = math.min(w - 1, x + radius);
-        final area = ((x1 - x0 + 1) * (y1 - y0 + 1)).toDouble();
-        final sum = integral[(y1 + 1) * stride + (x1 + 1)] -
-            integral[y0 * stride + (x1 + 1)] -
-            integral[(y1 + 1) * stride + x0] +
-            integral[y0 * stride + x0];
-        final localMean = sum / area;
-        out[row + x] = (gray[row + x] - localMean + 128.0).clamp(0.0, 255.0);
-      }
+    for (var i = 0; i < out.length; i++) {
+      out[i] = (gray[i] - localMean[i] + 128.0).clamp(0.0, 255.0);
     }
     return out;
   }
 
-  /// Estimates the 80th-percentile background color distance on the outer frame
-  /// border so multi-modal cards (light body + dark portrait/header) are never
-  /// split by global Otsu.
-  static double _computeBorderBgNoise(Float32List bgDist, int w, int h) {
+  static double _computeBorderPercentile(
+    Float32List field,
+    int w,
+    int h,
+    double q,
+  ) {
     final mx = math.max(3, (w * 0.04).round());
     final my = math.max(3, (h * 0.04).round());
     final vals = <double>[];
@@ -421,39 +650,43 @@ class DocumentEdgeDetector {
       final row = y * w;
       for (var x = 0; x < w; x++) {
         if (x < mx || x >= w - mx || y < my || y >= h - my) {
-          vals.add(bgDist[row + x]);
+          vals.add(field[row + x]);
         }
       }
     }
     if (vals.isEmpty) return 8.0;
     vals.sort();
-    return vals[(vals.length * 0.80).floor()];
+    return vals[(vals.length * q).floor().clamp(0, vals.length - 1)];
   }
 
   // ---------------------------------------------------------------------------
   // Stage 2: Four Complementary Candidate Generators
   // ---------------------------------------------------------------------------
 
-  static List<ScanQuad> _generateFromColorDistance(_ImageFeatures feat) {
+  static List<ScanQuad> _generateFromDeskDeviation(_ImageFeatures feat) {
     final w = feat.w;
     final h = feat.h;
-    final otsu = feat.bgOtsu;
-    final noiseFloor = math.max(14.0, feat.borderBgNoise * 2.2);
+    final otsu = feat.deskOtsu;
+    final noiseFloor = math.max(6.5, feat.borderDeskNoise * 2.1);
     final thresholds = <double>{
       noiseFloor,
-      math.max(22.0, feat.borderBgNoise * 3.1),
-      math.max(18.0, otsu * 0.55),
-      math.max(20.0, otsu),
+      math.max(14.0, feat.borderDeskNoise * 2.65),
+      math.max(18.0, otsu * 0.52),
+      math.max(24.0, otsu),
     };
 
     final quads = <ScanQuad>[];
     for (final thresh in thresholds) {
       final mask = Uint8List(w * h);
       for (var i = 0; i < mask.length; i++) {
-        mask[i] = feat.bgDist[i] >= thresh ? 1 : 0;
+        mask[i] = feat.deskDev[i] >= thresh ? 1 : 0;
       }
-      // Close small edge breaks -> flood-fill holes from border -> open speckles.
-      final solid = _morphOpen(_fillHolesFromBorder(_morphClose(mask, w, h), w, h), w, h);
+      // Close small edge breaks -> flood-fill internal holes from border -> remove speckles.
+      final solid = _morphOpen(
+        _fillHolesFromBorder(_morphClose(mask, w, h), w, h),
+        w,
+        h,
+      );
       quads.addAll(_extractQuadsFromComponents(solid, w, h, maxComponents: 5));
     }
     return quads;
@@ -472,8 +705,11 @@ class DocumentEdgeDetector {
           final isFg = brightTarget ? field[i] >= otsu : field[i] <= otsu;
           mask[i] = isFg ? 1 : 0;
         }
-        final solid =
-            _morphOpen(_fillHolesFromBorder(_morphClose(mask, w, h), w, h), w, h);
+        final solid = _morphOpen(
+          _fillHolesFromBorder(_morphClose(mask, w, h), w, h),
+          w,
+          h,
+        );
         quads.addAll(_extractQuadsFromComponents(solid, w, h, maxComponents: 4));
       }
     }
@@ -485,34 +721,84 @@ class DocumentEdgeDetector {
     final h = feat.h;
     final quads = <ScanQuad>[];
 
-    // 1. Dilate Canny edges by 1px to seal micro-gaps around cards, then flood-fill
-    // from the image border: every closed card/paper boundary pops out as a solid region!
-    final closedEdges = _dilate3x3(feat.canny, w, h);
-    final trappedRegions = _fillHolesFromBorder(closedEdges, w, h);
-    // Remove thin edge strands (keep solid filled interiors).
-    final interiors = _morphOpen(trappedRegions, w, h);
-    quads.addAll(_extractQuadsFromComponents(interiors, w, h, maxComponents: 6));
+    // Adaptive contact-shadow edge map: on smooth same-color desks (ΔRGB ≈ 0),
+    // the faint dark contact shadow around a white sheet/card forms a closed loop!
+    final valleyThresh = math.max(3.2, feat.borderTexMedian * 2.2);
+    final shadowLoop = Uint8List(w * h);
+    for (var i = 0; i < shadowLoop.length; i++) {
+      if (feat.cannyCoarse[i] == 1 || feat.shadowValley[i] >= valleyThresh) {
+        shadowLoop[i] = 1;
+      }
+    }
 
-    // 2. Also examine top individual connected Canny edge contours (never merged globally!).
-    quads.addAll(
-      _extractQuadsFromComponents(
-        closedEdges,
-        w,
-        h,
-        maxComponents: 6,
-        minPixelCountRatio: 0.006,
-      ),
-    );
-
+    for (var pass = 0; pass < 3; pass++) {
+      final canny = pass == 0
+          ? feat.cannyFine
+          : (pass == 1 ? feat.cannyCoarse : shadowLoop);
+      final closedEdges = _dilate3x3(canny, w, h);
+      final trappedRegions = _fillHolesFromBorder(closedEdges, w, h);
+      final interiors = pass == 2
+          ? _erode3x3(_erode3x3(trappedRegions, w, h), w, h)
+          : _morphOpen(trappedRegions, w, h);
+      quads.addAll(_extractQuadsFromComponents(interiors, w, h, maxComponents: 5));
+      if (pass < 2) {
+        quads.addAll(
+          _extractQuadsFromComponents(
+            closedEdges,
+            w,
+            h,
+            maxComponents: 5,
+            minPixelCountRatio: 0.006,
+          ),
+        );
+      }
+    }
     return quads;
   }
 
-  /// Gradient-guided Hough Transform 4-line orthogonal rectangle finder.
-  /// Excels on rounded-corner cards, low-contrast desks, and cluttered backgrounds!
+  /// Saturated-weight dual-scale Hough Transform 4-line rectangle finder.
+  /// Bounding per-pixel vote weight prevents black magnetic stripes / dark headers
+  /// from drowning out long, straight, low-contrast card edges!
   static List<ScanQuad> _generateFromHoughLines(_ImageFeatures feat) {
-    final w = feat.w;
-    final h = feat.h;
-    const thetaBins = 180; // 1° resolution
+    final quads = <ScanQuad>[];
+    quads.addAll(
+      _runSingleHough(
+        w: feat.w,
+        h: feat.h,
+        canny: feat.cannyCoarse,
+        gx: feat.coarseGx,
+        gy: feat.coarseGy,
+        mag: feat.coarseMag,
+        minMag: 3.0,
+        maxQuads: 60,
+      ),
+    );
+    quads.addAll(
+      _runSingleHough(
+        w: feat.w,
+        h: feat.h,
+        canny: feat.cannyFine,
+        gx: feat.gx,
+        gy: feat.gy,
+        mag: feat.gradMag,
+        minMag: 5.0,
+        maxQuads: 50,
+      ),
+    );
+    return quads;
+  }
+
+  static List<ScanQuad> _runSingleHough({
+    required int w,
+    required int h,
+    required Uint8List canny,
+    required Float32List gx,
+    required Float32List gy,
+    required Float32List mag,
+    required double minMag,
+    required int maxQuads,
+  }) {
+    const thetaBins = 180;
     const rhoStep = 2.0;
     final diag = math.sqrt(w * w + h * h);
     final rhoCount = ((2.0 * diag) / rhoStep).ceil() + 2;
@@ -528,41 +814,42 @@ class DocumentEdgeDetector {
 
     final acc = Float32List(thetaBins * rhoCount);
 
-    // Vote only around each Canny edge pixel's true normal direction (±6°),
-    // which suppresses random clutter/text while making true card edges spike!
     for (var y = 2; y < h - 2; y++) {
       final row = y * w;
       for (var x = 2; x < w - 2; x++) {
         final idx = row + x;
-        if (feat.canny[idx] == 0) continue;
-        final mag = feat.gradMag[idx];
-        if (mag < 5.0) continue;
+        if (canny[idx] == 0) continue;
+        final m = mag[idx];
+        if (m < minMag) continue;
 
-        var deg = (math.atan2(feat.gy[idx], feat.gx[idx]) * 180.0 / math.pi).round();
+        var deg = (math.atan2(gy[idx], gx[idx]) * 180.0 / math.pi).round();
         deg = ((deg % 180) + 180) % 180;
-        final weight = math.min(mag, 60.0);
 
-        for (var dt = -5; dt <= 5; dt++) {
+        // Saturated vote weight in [1.0 .. 2.2]: prioritizes LONG straight lines
+        // over short ultra-high-contrast internal stripes!
+        final weight = 1.0 + 0.6 * math.min(m / math.max(6.0, minMag * 2.5), 2.0);
+
+        for (var dt = -4; dt <= 4; dt++) {
           final t = (deg + dt + thetaBins) % thetaBins;
           final rho = x * cosTable[t] + y * sinTable[t];
           final rBin = ((rho + rhoOffset) / rhoStep).round();
           if (rBin >= 0 && rBin < rhoCount) {
-            final falloff = dt == 0 ? 1.0 : (1.0 - dt.abs() / 7.0);
+            final falloff = dt == 0 ? 1.0 : (1.0 - dt.abs() / 6.0);
             acc[t * rhoCount + rBin] += weight * falloff;
           }
         }
       }
     }
 
-    // Extract top non-maximum-suppressed Hough peak lines.
     final peaks = <_HoughLine>[];
     const nmsTheta = 6;
-    const nmsRho = 7;
+    const nmsRho = 6;
+    final minVotes = math.min(w, h) * 0.14;
 
     for (var t = 0; t < thetaBins; t++) {
       for (var r = 1; r < rhoCount - 1; r++) {
         final v = acc[t * rhoCount + r];
-        if (v < 90.0) continue;
+        if (v < minVotes) continue;
 
         var isMax = true;
         for (var dt = -nmsTheta; dt <= nmsTheta && isMax; dt++) {
@@ -593,9 +880,8 @@ class DocumentEdgeDetector {
 
     if (peaks.length < 4) return const [];
     peaks.sort((a, b) => b.votes.compareTo(a.votes));
-    final topLines = peaks.take(20).toList();
+    final topLines = peaks.take(26).toList();
 
-    // Build near-parallel line pairs separated by at least 10% of the short image side.
     final minSep = math.min(w, h) * 0.10;
     final pairs = <(_HoughLine, _HoughLine, double)>[];
     for (var i = 0; i < topLines.length; i++) {
@@ -605,7 +891,6 @@ class DocumentEdgeDetector {
         final dTheta = _angleDiff180(a.thetaDeg, b.thetaDeg);
         if (dTheta > 18.0) continue;
 
-        // Compute distance between lines evaluated at image center.
         final cx = w * 0.5;
         final cy = h * 0.5;
         final dA = a.cosT * cx + a.sinT * cy - a.rho;
@@ -620,15 +905,14 @@ class DocumentEdgeDetector {
 
     if (pairs.length < 2) return const [];
     pairs.sort((a, b) => b.$3.compareTo(a.$3));
-    final topPairs = pairs.take(24).toList();
+    final topPairs = pairs.take(28).toList();
 
     final quads = <ScanQuad>[];
     for (var i = 0; i < topPairs.length; i++) {
       final p1 = topPairs[i];
-      final meanAngle1 = p1.$1.thetaDeg;
       for (var j = i + 1; j < topPairs.length; j++) {
         final p2 = topPairs[j];
-        final orthoDiff = _angleDiff180(meanAngle1, p2.$1.thetaDeg);
+        final orthoDiff = _angleDiff180(p1.$1.thetaDeg, p2.$1.thetaDeg);
         if (orthoDiff < 55.0 || orthoDiff > 125.0) continue;
 
         final c1 = _intersectLines(p1.$1, p2.$1);
@@ -637,7 +921,6 @@ class DocumentEdgeDetector {
         final c4 = _intersectLines(p1.$2, p2.$1);
         if (c1 == null || c2 == null || c3 == null || c4 == null) continue;
 
-        // Allow slight margin outside [0..w, 0..h] before clamping check.
         final margin = math.max(w, h) * 0.04;
         bool inFrame(Point2D p) =>
             p.x >= -margin &&
@@ -658,7 +941,7 @@ class DocumentEdgeDetector {
             )
             .toList();
         quads.add(ScanQuad.fromUnordered(norm));
-        if (quads.length >= 90) return quads;
+        if (quads.length >= maxQuads) return quads;
       }
     }
     return quads;
@@ -785,7 +1068,6 @@ class DocumentEdgeDetector {
       final hull = _convexHull(pts);
       if (hull.length < 4) continue;
 
-      // Fit 1: Iterative minimum-area-loss 4-corner polygon (handles skewed perspective).
       final poly4 = _reducePolygonToQuad(hull);
       if (poly4 != null && poly4.length == 4) {
         quads.add(
@@ -795,7 +1077,6 @@ class DocumentEdgeDetector {
         );
       }
 
-      // Fit 2: Rotating-calipers Minimum-Area Bounding Rectangle (ideal for rounded cards!).
       final obb = _minAreaBoundingRect(hull);
       if (obb != null && obb.length == 4) {
         quads.add(
@@ -815,8 +1096,6 @@ class DocumentEdgeDetector {
     return quads;
   }
 
-  /// Rotating-calipers minimum-area bounding rectangle of a convex hull.
-  /// Crucially recovers sharp virtual corner intersections for rounded-corner cards!
   static List<Point2D>? _minAreaBoundingRect(List<Point2D> hull) {
     final n = hull.length;
     if (n < 3) return null;
@@ -866,7 +1145,7 @@ class DocumentEdgeDetector {
   }
 
   // ---------------------------------------------------------------------------
-  // Stage 3: Unified Directional Physics-Based Quad Scorer
+  // Stage 3: Unified Physics Scorer (Directional Edge + Texture + Shadow + Clean Exterior)
   // ---------------------------------------------------------------------------
 
   static ScanQuad? _normalizeAndValidate(ScanQuad raw) {
@@ -874,7 +1153,6 @@ class DocumentEdgeDetector {
     final ordered = ScanQuad.fromUnordered(clamped.corners);
     if (!ordered.isConvex) return null;
 
-    // Allow down to 3.5% frame area so small cards photographed from normal distance work!
     final area = ordered.normalizedArea;
     if (area < 0.035 || area > 0.96) return null;
     return ordered;
@@ -891,7 +1169,6 @@ class DocumentEdgeDetector {
         .map((p) => Point2D(p.x * (w - 1), p.y * (h - 1)))
         .toList();
 
-    // 1. Validate interior angles & side length ratios.
     final sideLens = Float64List(4);
     var angleQuality = 1.0;
     for (var i = 0; i < 4; i++) {
@@ -908,7 +1185,6 @@ class DocumentEdgeDetector {
       angleQuality *= (1.0 - dev / 130.0).clamp(0.35, 1.0);
     }
 
-    // Opposite edge perspective ratio sanity (prevents wedges / triangles).
     final topBotRatio =
         math.max(sideLens[0], sideLens[2]) / math.max(1.0, math.min(sideLens[0], sideLens[2]));
     final leftRightRatio =
@@ -920,19 +1196,17 @@ class DocumentEdgeDetector {
     final aspect = avgW / math.max(1.0, avgH);
     if (aspect < 0.28 || aspect > 3.4) return 0.0;
 
-    // 2. Measure directional normal-aligned gradient support, inside/outside contrast,
-    // AND exterior desk cleanliness on ALL 4 sides (prevents locking onto internal
-    // card headers or tables inside a document!).
     final sideCoverages = Float64List(4);
     final sideStrengths = Float64List(4);
     final sideContrasts = Float64List(4);
     final sideOutFg = Float64List(4);
     final sideInFg = Float64List(4);
+    final sideShadowCov = Float64List(4);
     final fgThresh = math
-        .max(18.0, math.min(feat.bgOtsu * 0.58, feat.borderBgNoise * 2.6))
-        .clamp(18.0, 42.0);
+        .max(6.5, math.min(feat.deskOtsu * 0.55, feat.borderDeskNoise * 2.15))
+        .clamp(6.5, 36.0);
+    final valleyThresh = math.max(3.2, feat.borderTexMedian * 2.2);
 
-    // Quad centroid in pixels to orient outward normal consistently.
     final qCx = cornersPx.fold<double>(0, (s, p) => s + p.x) * 0.25;
     final qCy = cornersPx.fold<double>(0, (s, p) => s + p.y) * 0.25;
 
@@ -942,7 +1216,6 @@ class DocumentEdgeDetector {
       final dx = b.x - a.x;
       final dy = b.y - a.y;
       final len = math.max(1.0, math.sqrt(dx * dx + dy * dy));
-      // Outward unit normal perpendicular to edge (a -> b).
       var nx = dy / len;
       var ny = -dx / len;
       final midX = (a.x + b.x) * 0.5;
@@ -952,53 +1225,98 @@ class DocumentEdgeDetector {
         ny = -ny;
       }
 
-      const samples = 32;
+      const samples = 34;
       var hits = 0;
+      var shadowHits = 0;
       var strengthSum = 0.0;
       var contrastSum = 0.0;
       var outFgHits = 0;
       var inFgHits = 0;
       var validSamples = 0;
 
-      // Skip outer 10% near corners so rounded card corners don't penalize true edges!
       for (var s = 0; s < samples; s++) {
         final t = 0.10 + 0.80 * (s / (samples - 1));
         final px = a.x + dx * t;
         final py = a.y + dy * t;
 
-        // Search ±2px along normal for maximum directional gradient |grad · n|.
         var bestNormalGrad = 0.0;
+        var bestCoarseGrad = 0.0;
+        var bestValley = 0.0;
         for (var off = -2; off <= 2; off++) {
           final sx = (px + nx * off).round().clamp(1, w - 2);
           final sy = (py + ny * off).round().clamp(1, h - 2);
           final idx = sy * w + sx;
           final aligned = (feat.gx[idx] * nx + feat.gy[idx] * ny).abs();
           if (aligned > bestNormalGrad) bestNormalGrad = aligned;
+          final cAligned = (feat.coarseGx[idx] * nx + feat.coarseGy[idx] * ny).abs();
+          if (cAligned > bestCoarseGrad) bestCoarseGrad = cAligned;
+          final val = feat.shadowValley[idx];
+          if (val > bestValley) bestValley = val;
         }
 
-        if (bestNormalGrad >= feat.edgeThresh) hits++;
-        strengthSum += math.min(bestNormalGrad / feat.strongEdgeScale, 1.35);
+        // Count hit if fine directional gradient, coarse+texture gradient, OR contact shadow triggers!
+        final isShadowHit = bestValley >= valleyThresh;
+        if (isShadowHit) shadowHits++;
+        final isEdgeHit = bestNormalGrad >= feat.edgeThresh ||
+            bestCoarseGrad >= feat.coarseEdgeThresh ||
+            isShadowHit;
+        if (isEdgeHit) hits++;
 
-        // Measure color jump & foreground/background status across boundary (6px inside vs 6px outside).
-        final inX = (px - nx * 6.0).round().clamp(0, w - 1);
-        final inY = (py - ny * 6.0).round().clamp(0, h - 1);
-        final outX = (px + nx * 6.0).round().clamp(0, w - 1);
-        final outY = (py + ny * 6.0).round().clamp(0, h - 1);
-        final inIdx = inY * w + inX;
-        final outIdx = outY * w + outX;
+        // Gently saturate strength so ultra-dark internal stripes don't overpower real outer borders.
+        final normStr = math.min(bestNormalGrad / (feat.edgeThresh * 2.2), 1.0);
+        final coarseStr = math.min(bestCoarseGrad / (feat.coarseEdgeThresh * 2.0), 1.0);
+        final shadowStr = isShadowHit ? math.min(bestValley / 8.0, 0.90) : 0.0;
+        strengthSum += math.max(normStr, math.max(coarseStr, shadowStr));
 
-        if (feat.bgDist[outIdx] >= fgThresh) outFgHits++;
-        if (feat.bgDist[inIdx] >= fgThresh) inFgHits++;
+        // Sample BOTH near (-2.5px / +3.0px) and mid (-5.5px / +6.5px) across the edge!
+        // Checking near-outside (+3.0px) prevents an internal text line or magnetic stripe
+        // from vaulting over a narrow 3px smooth outer card margin onto the desk!
+        final nearInX = (px - nx * 2.5).round().clamp(0, w - 1);
+        final nearInY = (py - ny * 2.5).round().clamp(0, h - 1);
+        final midInX = (px - nx * 5.5).round().clamp(0, w - 1);
+        final midInY = (py - ny * 5.5).round().clamp(0, h - 1);
+        final nearOutX = (px + nx * 3.0).round().clamp(0, w - 1);
+        final nearOutY = (py + ny * 3.0).round().clamp(0, h - 1);
+        final midOutX = (px + nx * 6.5).round().clamp(0, w - 1);
+        final midOutY = (py + ny * 6.5).round().clamp(0, h - 1);
 
-        final dr = feat.r[inIdx] - feat.r[outIdx];
-        final dg = feat.g[inIdx] - feat.g[outIdx];
-        final db = feat.b[inIdx] - feat.b[outIdx];
+        final nearInIdx = nearInY * w + nearInX;
+        final midInIdx = midInY * w + midInX;
+        final nearOutIdx = nearOutY * w + nearOutX;
+        final midOutIdx = midOutY * w + midOutX;
+
+        final nearOutIsShadow = feat.shadowValley[nearOutIdx] >= 2.2;
+        if ((!nearOutIsShadow && feat.deskDev[nearOutIdx] >= fgThresh) ||
+            feat.deskDev[midOutIdx] >= fgThresh) {
+          outFgHits++;
+        }
+        if (feat.deskDev[nearInIdx] >= fgThresh ||
+            feat.deskDev[midInIdx] >= fgThresh) {
+          inFgHits++;
+        }
+
+        final dr = feat.r[nearInIdx] - feat.r[midOutIdx];
+        final dg = feat.g[nearInIdx] - feat.g[midOutIdx];
+        final db = feat.b[nearInIdx] - feat.b[midOutIdx];
         final cJump = math.sqrt((dr * dr + dg * dg + db * db) / 3.0);
-        contrastSum += math.min(cJump / 48.0, 1.3);
+        var texJump = 0.0;
+        if (feat.borderTexMedian >= 2.2) {
+          // True outer edge transitions from smooth card inside (-2.5..-5.5px) to
+          // consistently textured desk outside (BOTH +3.0px and +6.5px!).
+          final outTex = math.min(feat.texMap[nearOutIdx], feat.texMap[midOutIdx]);
+          final inTex = math.min(feat.texMap[nearInIdx], feat.texMap[midInIdx]);
+          texJump = (outTex - inTex).clamp(0.0, 10.0) /
+              math.max(1.8, feat.borderTexMedian * 0.65);
+        }
+        contrastSum += math.min(
+          math.max(cJump / 40.0, math.max(texJump, shadowStr * 0.75)),
+          1.15,
+        );
         validSamples++;
       }
 
       sideCoverages[i] = hits / math.max(1, validSamples);
+      sideShadowCov[i] = shadowHits / math.max(1, validSamples);
       sideStrengths[i] = strengthSum / math.max(1, validSamples);
       sideContrasts[i] = contrastSum / math.max(1, validSamples);
       sideOutFg[i] = outFgHits / math.max(1, validSamples);
@@ -1015,26 +1333,33 @@ class DocumentEdgeDetector {
     final meanContrast =
         (sideContrasts[0] + sideContrasts[1] + sideContrasts[2] + sideContrasts[3]) * 0.25;
 
-    // Require genuine edge support on at least 3 strong sides and reasonable 4th side.
-    if (meanCov < 0.36 || secondMinCov < 0.30 || minCov < 0.16) return 0.0;
+    if (meanCov < 0.34 || secondMinCov < 0.28 || minCov < 0.14) return 0.0;
 
     // Exterior desk cleanliness: true outer card/document boundaries have clean desk
-    // outside ALL 4 edges and foreground inside ALL 4 edges. An inner box (e.g. below
-    // a card's colored header banner) has foreground immediately outside its top edge!
+    // (both color AND texture) outside ALL 4 edges and foreground inside ALL 4 edges!
     var exteriorCleanliness = 1.0;
-    if (feat.bgOtsu >= 14.0) {
+    if (feat.deskOtsu >= 14.0 || feat.borderTexMedian >= 2.2) {
       final maxOutFg = sideOutFg.reduce(math.max);
       final meanOutFg =
           (sideOutFg[0] + sideOutFg[1] + sideOutFg[2] + sideOutFg[3]) * 0.25;
       final meanInFg =
           (sideInFg[0] + sideInFg[1] + sideInFg[2] + sideInFg[3]) * 0.25;
+      final minShadowCov = sideShadowCov.reduce(math.min);
+      final meanShadowCov =
+          (sideShadowCov[0] + sideShadowCov[1] + sideShadowCov[2] + sideShadowCov[3]) * 0.25;
       final outClean =
-          (1.0 - 0.62 * maxOutFg) * (1.0 - 0.38 * meanOutFg);
-      final inPresence = (0.45 + 0.55 * meanInFg);
-      exteriorCleanliness = (outClean * inPresence).clamp(0.18, 1.05);
+          (1.0 - 0.68 * maxOutFg) * (1.0 - 0.42 * meanOutFg);
+      var inPresence = (0.42 + 0.58 * meanInFg);
+      // On identical-color smooth desks (ΔRGB ≈ 0), a white card/paper with blank margins
+      // shows its true perimeter via a continuous 4-sided contact shadow!
+      if (feat.borderTexMedian < 2.2 &&
+          meanShadowCov >= 0.55 &&
+          minShadowCov >= 0.35) {
+        inPresence = math.max(inPresence, 0.92);
+      }
+      exteriorCleanliness = (outClean * inPresence).clamp(0.14, 1.08);
     }
 
-    // 3. Reject quads hugging the literal photo frame borders (usually background bleed).
     var borderEdges = 0;
     for (var i = 0; i < 4; i++) {
       final a = quad.corners[i];
@@ -1048,32 +1373,32 @@ class DocumentEdgeDetector {
     if (borderEdges >= 3) return 0.0;
     final borderPenalty = borderEdges == 2 ? 0.65 : (borderEdges == 1 ? 0.88 : 1.0);
 
-    // 4. Smooth area weight: supports cards (5%..35%) AND A4 pages (35%..85%) fairly,
-    // without letting huge messy desk boxes win purely by having larger area.
     final area = quad.normalizedArea;
     final areaWeight = area < 0.08
         ? (0.72 + (area - 0.035) * 6.0)
-        : (area > 0.85 ? (1.0 - (area - 0.85) * 2.5) : 1.0 + math.sqrt(area) * 0.28);
+        : (area > 0.85 ? (1.0 - (area - 0.85) * 2.5) : 1.0 + math.sqrt(area) * 0.30);
 
-    // 5. Gentle center-framing prior (camera users center the document/card roughly in frame).
     final normCx = qCx / math.max(1, w - 1);
     final normCy = qCy / math.max(1, h - 1);
     final distFromCenter =
         math.sqrt(math.pow(normCx - 0.5, 2) + math.pow(normCy - 0.5, 2));
     final centerBonus = (1.12 - distFromCenter * 0.45).clamp(0.75, 1.12);
 
-    // 6. Optional card aspect ratio boost (ISO ID-1 = 85.6 / 54.0 ≈ 1.585).
+    // Subtle standard-form-factor bonus (A4 ≈ 1.414, ID/Bank Card ≈ 1.585, Letter ≈ 1.294).
+    final normAspect = aspect >= 1.0 ? aspect : (1.0 / aspect);
     var ratioBonus = 1.0;
     if (preferCardRatio) {
-      final normAspect = aspect >= 1.0 ? aspect : (1.0 / aspect);
       final diff = (normAspect - 1.585).abs();
       if (diff < 0.35) {
         ratioBonus = 1.24 - diff * 0.55;
       }
+    } else if (normAspect > 2.25) {
+      // Gently discourage overly skinny clipped strips (e.g., partial card missing a margin).
+      ratioBonus = (1.0 - (normAspect - 2.25) * 0.16).clamp(0.76, 1.0);
     }
 
     final coverageScore = 0.52 * meanCov + 0.30 * minCov + 0.18 * secondMinCov;
-    final edgeScore = 0.54 * coverageScore + 0.30 * meanStr + 0.16 * meanContrast;
+    final edgeScore = 0.56 * coverageScore + 0.26 * meanStr + 0.18 * meanContrast;
 
     return edgeScore *
         exteriorCleanliness *
@@ -1085,7 +1410,227 @@ class DocumentEdgeDetector {
   }
 
   // ---------------------------------------------------------------------------
-  // Stage 4: Sub-Pixel Straight-Line Fitting + Corner Intersection Refinement
+  // Stage 4: 1D Coherent Outward Parallel-Edge Expansion
+  // ---------------------------------------------------------------------------
+
+  /// Sweeps outward along each side's normal whenever foreground content (smooth
+  /// card margin, printed text, or logo) spills outside an initially detected side.
+  ///
+  /// Summing coherent signed gradients, texture-step jumps, and contact-shadow
+  /// troughs across the entire 1D edge span boosts SNR by ~sqrt(N), allowing even
+  /// ultra-low-contrast same-color card edges to lock cleanly!
+  static ScanQuad? _expandClippedSidesOutward(
+    ScanQuad initial,
+    _ImageFeatures feat,
+  ) {
+    final w = feat.w;
+    final h = feat.h;
+    final cornersPx = initial.corners
+        .map((p) => Point2D(p.x * (w - 1), p.y * (h - 1)))
+        .toList();
+
+    final qCx = cornersPx.fold<double>(0, (s, p) => s + p.x) * 0.25;
+    final qCy = cornersPx.fold<double>(0, (s, p) => s + p.y) * 0.25;
+    final fgThresh = math
+        .max(6.5, math.min(feat.deskOtsu * 0.55, feat.borderDeskNoise * 2.15))
+        .clamp(6.5, 36.0);
+
+    final lines = <_Line2D>[];
+    var expandedAny = false;
+
+    for (var i = 0; i < 4; i++) {
+      final a = cornersPx[i];
+      final b = cornersPx[(i + 1) % 4];
+      final dx = b.x - a.x;
+      final dy = b.y - a.y;
+      final len = math.sqrt(dx * dx + dy * dy);
+      if (len < 16.0) {
+        lines.add(_Line2D.fromPoints(a, b));
+        continue;
+      }
+
+      var nx = dy / len;
+      var ny = -dx / len;
+      final midX = (a.x + b.x) * 0.5;
+      final midY = (a.y + b.y) * 0.5;
+      if ((midX - qCx) * nx + (midY - qCy) * ny < 0) {
+        nx = -nx;
+        ny = -ny;
+      }
+
+      // Check how much foreground spills just outside this side (3px..10px out).
+      const samples = 36;
+      var outFgCount = 0;
+      for (var s = 0; s < samples; s++) {
+        final t = 0.08 + 0.84 * (s / (samples - 1));
+        final px = a.x + dx * t;
+        final py = a.y + dy * t;
+        var hit = false;
+        for (final off in [3.0, 6.0, 10.0]) {
+          final ox = (px + nx * off).round().clamp(0, w - 1);
+          final oy = (py + ny * off).round().clamp(0, h - 1);
+          if (feat.deskDev[oy * w + ox] >= fgThresh) {
+            hit = true;
+            break;
+          }
+        }
+        if (hit) outFgCount++;
+      }
+
+      final spillRatio = outFgCount / samples;
+      final minTrigger = feat.borderTexMedian >= 2.2 ? 0.12 : 0.18;
+      if (spillRatio < minTrigger) {
+        lines.add(_Line2D.fromPoints(a, b));
+        continue;
+      }
+
+      // Sweep outward up to 34% of the image along this normal, stopping before image edge.
+      final maxSweep = (math.max(w, h) * 0.34).round();
+      var bestShift = 0;
+      var bestShiftScore = 0.0;
+
+      for (var d = 3; d <= maxSweep; d++) {
+        final saX = a.x + nx * d;
+        final saY = a.y + ny * d;
+        final sbX = b.x + nx * d;
+        final sbY = b.y + ny * d;
+        if (saX < 4 ||
+            saX > w - 5 ||
+            saY < 4 ||
+            saY > h - 5 ||
+            sbX < 4 ||
+            sbX > w - 5 ||
+            sbY < 4 ||
+            sbY > h - 5) {
+          break;
+        }
+
+        var signedCoarseSum = 0.0;
+        var absCoarseSum = 0.0;
+        var shadowSum = 0.0;
+        var texJumpSum = 0.0;
+        var colorStepSum = 0.0;
+        var cleanOutsideHits = 0;
+        var fgInsideHits = 0;
+
+        for (var s = 0; s < samples; s++) {
+          final t = 0.08 + 0.84 * (s / (samples - 1));
+          final px = saX + dx * t;
+          final py = saY + dy * t;
+          final ix = px.round().clamp(1, w - 2);
+          final iy = py.round().clamp(1, h - 2);
+          final idx = iy * w + ix;
+
+          final proj = feat.coarseGx[idx] * nx + feat.coarseGy[idx] * ny;
+          signedCoarseSum += proj;
+          absCoarseSum += proj.abs();
+          shadowSum += feat.shadowValley[idx];
+
+          final nearInX = (px - nx * 2.5).round().clamp(0, w - 1);
+          final nearInY = (py - ny * 2.5).round().clamp(0, h - 1);
+          final midInX = (px - nx * 5.5).round().clamp(0, w - 1);
+          final midInY = (py - ny * 5.5).round().clamp(0, h - 1);
+          final nearOutX = (px + nx * 3.0).round().clamp(0, w - 1);
+          final nearOutY = (py + ny * 3.0).round().clamp(0, h - 1);
+          final midOutX = (px + nx * 6.5).round().clamp(0, w - 1);
+          final midOutY = (py + ny * 6.5).round().clamp(0, h - 1);
+
+          final nearInIdx = nearInY * w + nearInX;
+          final midInIdx = midInY * w + midInX;
+          final nearOutIdx = nearOutY * w + nearOutX;
+          final midOutIdx = midOutY * w + midOutX;
+
+          if (feat.deskDev[nearOutIdx] < fgThresh &&
+              feat.deskDev[midOutIdx] < fgThresh) {
+            cleanOutsideHits++;
+          }
+          if (feat.deskDev[nearInIdx] >= fgThresh ||
+              feat.deskDev[midInIdx] >= fgThresh) {
+            fgInsideHits++;
+          }
+
+          final dr = feat.r[nearInIdx] - feat.r[midOutIdx];
+          final dg = feat.g[nearInIdx] - feat.g[midOutIdx];
+          final db = feat.b[nearInIdx] - feat.b[midOutIdx];
+          colorStepSum += math.sqrt((dr * dr + dg * dg + db * db) / 3.0);
+
+          if (feat.borderTexMedian >= 2.2) {
+            final outTex =
+                math.min(feat.texMap[nearOutIdx], feat.texMap[midOutIdx]);
+            final inTex =
+                math.min(feat.texMap[nearInIdx], feat.texMap[midInIdx]);
+            texJumpSum += (outTex - inTex).clamp(0.0, 10.0);
+          }
+        }
+
+        final cleanOutRatio = cleanOutsideHits / samples;
+        final fgInRatio = fgInsideHits / samples;
+        if (cleanOutRatio < 0.62 || fgInRatio < 0.50) continue;
+
+        final coherentGrad = (signedCoarseSum / samples).abs();
+        final avgAbsGrad = absCoarseSum / samples;
+        final avgShadow = shadowSum / samples;
+        final avgColorStep = colorStepSum / samples;
+        final avgTexJump = feat.borderTexMedian >= 2.2
+            ? (texJumpSum / samples) / math.max(1.8, feat.borderTexMedian * 0.65)
+            : 0.0;
+
+        // Strong coherent line signal: consistent-sign gradient + color step + shadow + texture jump.
+        final lineSignal = (coherentGrad / 8.0).clamp(0.0, 1.4) +
+            (avgAbsGrad / 16.0).clamp(0.0, 0.7) +
+            (avgColorStep / 24.0).clamp(0.0, 0.9) +
+            (avgShadow / 4.5).clamp(0.0, 1.2) +
+            avgTexJump.clamp(0.0, 1.5);
+
+        if (lineSignal < 0.68) continue;
+
+        // Favor clean desk outside and genuine foreground enclosed inside.
+        final candidateScore =
+            lineSignal * cleanOutRatio * (0.45 + 0.55 * fgInRatio);
+        if (candidateScore > bestShiftScore) {
+          bestShiftScore = candidateScore;
+          bestShift = d;
+        }
+      }
+
+      if (bestShift >= 3) {
+        expandedAny = true;
+        lines.add(
+          _Line2D.fromPoints(
+            Point2D(a.x + nx * bestShift, a.y + ny * bestShift),
+            Point2D(b.x + nx * bestShift, b.y + ny * bestShift),
+          ),
+        );
+      } else {
+        lines.add(_Line2D.fromPoints(a, b));
+      }
+    }
+
+    if (!expandedAny) return null;
+
+    final newCorners = <Point2D>[];
+    for (var i = 0; i < 4; i++) {
+      final inter = _intersectLine2D(lines[(i + 3) % 4], lines[i]);
+      if (inter == null) return null;
+      if (inter.x < -w * 0.03 ||
+          inter.x > w * 1.03 ||
+          inter.y < -h * 0.03 ||
+          inter.y > h * 1.03) {
+        return null;
+      }
+      newCorners.add(
+        Point2D(
+          (inter.x / (w - 1)).clamp(0.0, 1.0),
+          (inter.y / (h - 1)).clamp(0.0, 1.0),
+        ),
+      );
+    }
+
+    return _normalizeAndValidate(ScanQuad.fromUnordered(newCorners));
+  }
+
+  // ---------------------------------------------------------------------------
+  // Stage 5: Sub-Pixel Straight-Line Fitting + Corner Intersection Refinement
   // ---------------------------------------------------------------------------
 
   static ScanQuad? _refineQuadByLineFitting(
@@ -1100,6 +1645,10 @@ class DocumentEdgeDetector {
 
     final qCx = cornersPx.fold<double>(0, (s, p) => s + p.x) * 0.25;
     final qCy = cornersPx.fold<double>(0, (s, p) => s + p.y) * 0.25;
+    final fgThresh = math
+        .max(6.5, math.min(feat.deskOtsu * 0.55, feat.borderDeskNoise * 2.15))
+        .clamp(6.5, 36.0);
+    final checkExterior = feat.deskOtsu >= 14.0 || feat.borderTexMedian >= 2.2;
 
     final fittedLines = <_Line2D>[];
 
@@ -1121,71 +1670,82 @@ class DocumentEdgeDetector {
       }
 
       const slices = 40;
-      const searchRad = 6;
+      const searchRad = 5;
       final candidates = <({Point2D pt, double offset, double weight})>[];
 
-      // Exclude 13% near each corner so rounded card corners never bend the fitted line!
+      double edgeResponseAt(double bx, double by, int off) {
+        final sx = (bx + nx * off).round().clamp(1, w - 2);
+        final sy = (by + ny * off).round().clamp(1, h - 2);
+        final idx = sy * w + sx;
+        final gFine = (feat.gx[idx] * nx + feat.gy[idx] * ny).abs();
+        final gCoarse = (feat.coarseGx[idx] * nx + feat.coarseGy[idx] * ny).abs();
+        final valley = feat.shadowValley[idx] * 2.2;
+        var resp = math.max(gFine, math.max(gCoarse * 1.15, valley));
+
+        // Guard against inward pull onto adjacent internal magnetic stripes or printed text!
+        if (checkExterior && resp > 0.0) {
+          final ox = (bx + nx * (off + 3.0)).round().clamp(0, w - 1);
+          final oy = (by + ny * (off + 3.0)).round().clamp(0, h - 1);
+          final outIsFg = feat.deskDev[oy * w + ox] >= fgThresh;
+          if (outIsFg) {
+            resp *= 0.22;
+          } else {
+            final ix = (bx + nx * (off - 2.5)).round().clamp(0, w - 1);
+            final iy = (by + ny * (off - 2.5)).round().clamp(0, h - 1);
+            if (feat.deskDev[iy * w + ix] >= fgThresh) {
+              resp *= 1.12;
+            }
+          }
+        }
+        return resp;
+      }
+
+      // Exclude outer 13% near corners so rounded card corners never pull fitted lines inward!
       for (var s = 0; s < slices; s++) {
         final t = 0.13 + 0.74 * (s / (slices - 1));
         final bx = a.x + dx * t;
         final by = a.y + dy * t;
 
-        var bestOff = 0.0;
         var bestVal = 0.0;
         var bestOffInt = 0;
 
         for (var off = -searchRad; off <= searchRad; off++) {
-          final sx = (bx + nx * off).round().clamp(1, w - 2);
-          final sy = (by + ny * off).round().clamp(1, h - 2);
-          final idx = sy * w + sx;
-          final val = (feat.gx[idx] * nx + feat.gy[idx] * ny).abs();
+          final val = edgeResponseAt(bx, by, off);
           if (val > bestVal) {
             bestVal = val;
             bestOffInt = off;
           }
         }
 
-        if (bestVal < feat.edgeThresh * 0.85) continue;
+        if (bestVal < feat.coarseEdgeThresh * 0.85) continue;
 
-        // Sub-pixel parabolic peak refinement along the normal.
-        bestOff = bestOffInt.toDouble();
+        var bestOff = bestOffInt.toDouble();
         if (bestOffInt > -searchRad && bestOffInt < searchRad) {
-          double sampleAt(int o) {
-            final sx = (bx + nx * o).round().clamp(1, w - 2);
-            final sy = (by + ny * o).round().clamp(1, h - 2);
-            final idx = sy * w + sx;
-            return (feat.gx[idx] * nx + feat.gy[idx] * ny).abs();
-          }
-
-          final vPrev = sampleAt(bestOffInt - 1);
+          final vPrev = edgeResponseAt(bx, by, bestOffInt - 1);
           final vCurr = bestVal;
-          final vNext = sampleAt(bestOffInt + 1);
+          final vNext = edgeResponseAt(bx, by, bestOffInt + 1);
           final denom = vPrev - 2.0 * vCurr + vNext;
           if (denom.abs() > 1e-4) {
-            final delta = (0.5 * (vPrev - vNext) / denom).clamp(-0.5, 0.5);
-            bestOff += delta;
+            bestOff += (0.5 * (vPrev - vNext) / denom).clamp(-0.5, 0.5);
           }
         }
 
         candidates.add((
           pt: Point2D(bx + nx * bestOff, by + ny * bestOff),
           offset: bestOff,
-          weight: bestVal,
+          weight: math.min(bestVal, 40.0),
         ));
       }
 
       if (candidates.length < 10) {
-        // Keep original line cleanly if this side lacks enough crisp points.
         fittedLines.add(_Line2D.fromPoints(a, b));
         continue;
       }
 
-      // Robust median-offset trimming rejects fingers / shadows / clutter.
       final offsets = candidates.map((c) => c.offset).toList()..sort();
       final medOff = offsets[offsets.length ~/ 2];
-      final inliers = candidates
-          .where((c) => (c.offset - medOff).abs() <= 2.6)
-          .toList();
+      final inliers =
+          candidates.where((c) => (c.offset - medOff).abs() <= 2.6).toList();
 
       if (inliers.length < 8) {
         fittedLines.add(_Line2D.fromPoints(a, b));
@@ -1196,12 +1756,9 @@ class DocumentEdgeDetector {
       fittedLines.add(line ?? _Line2D.fromPoints(a, b));
     }
 
-    // Compute exact 4 sharp corners by intersecting adjacent fitted straight lines!
     final refinedPx = <Point2D>[];
     for (var i = 0; i < 4; i++) {
-      final lPrev = fittedLines[(i + 3) % 4];
-      final lCurr = fittedLines[i];
-      final inter = _intersectLine2D(lPrev, lCurr);
+      final inter = _intersectLine2D(fittedLines[(i + 3) % 4], fittedLines[i]);
       if (inter == null) return null;
       if (inter.x < -w * 0.04 ||
           inter.x > w * 1.04 ||
@@ -1223,7 +1780,6 @@ class DocumentEdgeDetector {
     return _normalizeAndValidate(ScanQuad.fromUnordered(norm));
   }
 
-  /// Weighted Total-Least-Squares (2D eigenvector) straight-line fit `ax + by + c = 0`.
   static _Line2D? _fitWeightedLine(
     List<({Point2D pt, double offset, double weight})> pts,
   ) {
@@ -1248,9 +1804,7 @@ class DocumentEdgeDetector {
       sxy += p.weight * dx * dy;
     }
 
-    // Normal direction is eigenvector of smallest eigenvalue of covariance matrix.
     final angle = 0.5 * math.atan2(2.0 * sxy, sxx - syy);
-    // Principal axis along the line is (cos(angle), sin(angle)); normal is (-sin, cos).
     final a = -math.sin(angle);
     final b = math.cos(angle);
     final c = -(a * meanX + b * meanY);
@@ -1261,7 +1815,40 @@ class DocumentEdgeDetector {
   // Low-level Image Processing & Geometry Primitives
   // ---------------------------------------------------------------------------
 
-  /// True Canny edge detector: directional non-maximum suppression + hysteresis.
+  /// O(W*H) integral-image box blur of arbitrary radius.
+  static Float32List _boxBlur(Float32List src, int w, int h, int radius) {
+    final stride = w + 1;
+    final integral = Float64List(stride * (h + 1));
+    for (var y = 0; y < h; y++) {
+      var rowSum = 0.0;
+      final srcRow = y * w;
+      final dstRow = (y + 1) * stride;
+      final prevRow = y * stride;
+      for (var x = 0; x < w; x++) {
+        rowSum += src[srcRow + x];
+        integral[dstRow + x + 1] = integral[prevRow + x + 1] + rowSum;
+      }
+    }
+
+    final out = Float32List(w * h);
+    for (var y = 0; y < h; y++) {
+      final y0 = math.max(0, y - radius);
+      final y1 = math.min(h - 1, y + radius);
+      final row = y * w;
+      for (var x = 0; x < w; x++) {
+        final x0 = math.max(0, x - radius);
+        final x1 = math.min(w - 1, x + radius);
+        final area = ((x1 - x0 + 1) * (y1 - y0 + 1)).toDouble();
+        final sum = integral[(y1 + 1) * stride + (x1 + 1)] -
+            integral[y0 * stride + (x1 + 1)] -
+            integral[(y1 + 1) * stride + x0] +
+            integral[y0 * stride + x0];
+        out[row + x] = sum / area;
+      }
+    }
+    return out;
+  }
+
   static Uint8List _cannyEdges(
     Float32List gx,
     Float32List gy,
@@ -1284,19 +1871,15 @@ class DocumentEdgeDetector {
         double m1, m2;
 
         if (ax > ay * 2.414) {
-          // ~0° horizontal gradient -> compare left & right
           m1 = mag[idx - 1];
           m2 = mag[idx + 1];
         } else if (ay > ax * 2.414) {
-          // ~90° vertical gradient -> compare up & down
           m1 = mag[idx - w];
           m2 = mag[idx + w];
         } else if ((gx[idx] > 0) == (gy[idx] > 0)) {
-          // ~45° diagonal
           m1 = mag[idx - w - 1];
           m2 = mag[idx + w + 1];
         } else {
-          // ~135° anti-diagonal
           m1 = mag[idx - w + 1];
           m2 = mag[idx + w - 1];
         }
@@ -1307,7 +1890,6 @@ class DocumentEdgeDetector {
       }
     }
 
-    // Hysteresis BFS from strong edge pixels through connected weak edge pixels.
     final out = Uint8List(w * h);
     final queue = Int32List(w * h);
     var head = 0;
@@ -1343,8 +1925,6 @@ class DocumentEdgeDetector {
     return out;
   }
 
-  /// Flood-fills background pixels reachable from the outer image border so any
-  /// enclosed interior holes (portraits, text, chips inside cards) become solid foreground.
   static Uint8List _fillHolesFromBorder(Uint8List mask, int w, int h) {
     final outside = Uint8List(w * h);
     final queue = Int32List(w * h);
@@ -1557,7 +2137,8 @@ class DocumentEdgeDetector {
       for (var x = 0; x < w; x++) {
         final xl = x > 0 ? x - 1 : 0;
         final xr = x + 1 < w ? x + 1 : w - 1;
-        tmp[row + x] = (src[row + xl] + 2.0 * src[row + x] + src[row + xr]) * 0.25;
+        tmp[row + x] =
+            (src[row + xl] + 2.0 * src[row + x] + src[row + xr]) * 0.25;
       }
     }
     for (var y = 0; y < h; y++) {
@@ -1567,7 +2148,8 @@ class DocumentEdgeDetector {
       final r1 = y * w;
       final r2 = yd * w;
       for (var x = 0; x < w; x++) {
-        dst[r1 + x] = (tmp[r0 + x] + 2.0 * tmp[r1 + x] + tmp[r2 + x]) * 0.25;
+        dst[r1 + x] =
+            (tmp[r0 + x] + 2.0 * tmp[r1 + x] + tmp[r2 + x]) * 0.25;
       }
     }
     return dst;
@@ -1635,14 +2217,24 @@ class _ImageFeatures {
     required this.b,
     required this.gray,
     required this.normGray,
+    required this.texMap,
+    required this.borderTexMedian,
+    required this.borderTexMad,
+    required this.shadowValley,
     required this.gx,
     required this.gy,
     required this.gradMag,
-    required this.canny,
-    required this.bgDist,
-    required this.bgOtsu,
-    required this.borderBgNoise,
+    required this.coarseGx,
+    required this.coarseGy,
+    required this.coarseMag,
+    required this.cannyFine,
+    required this.cannyCoarse,
+    required this.deskDev,
+    required this.bgColorDist,
+    required this.deskOtsu,
+    required this.borderDeskNoise,
     required this.edgeThresh,
+    required this.coarseEdgeThresh,
     required this.strongEdgeScale,
   });
 
@@ -1653,14 +2245,24 @@ class _ImageFeatures {
   final Float32List b;
   final Float32List gray;
   final Float32List normGray;
+  final Float32List texMap;
+  final double borderTexMedian;
+  final double borderTexMad;
+  final Float32List shadowValley;
   final Float32List gx;
   final Float32List gy;
   final Float32List gradMag;
-  final Uint8List canny;
-  final Float32List bgDist;
-  final double bgOtsu;
-  final double borderBgNoise;
+  final Float32List coarseGx;
+  final Float32List coarseGy;
+  final Float32List coarseMag;
+  final Uint8List cannyFine;
+  final Uint8List cannyCoarse;
+  final Float32List deskDev;
+  final Float32List bgColorDist;
+  final double deskOtsu;
+  final double borderDeskNoise;
   final double edgeThresh;
+  final double coarseEdgeThresh;
   final double strongEdgeScale;
 }
 

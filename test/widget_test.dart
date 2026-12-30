@@ -229,7 +229,7 @@ void main() {
     await tester.tap(find.byKey(const Key('home_settings_btn')));
     await tester.pumpAndSettle();
     expect(find.text('零广告 · 零网络权限承诺'), findsOneWidget);
-    expect(find.text('Local Scan v1.0.2'), findsOneWidget);
+    expect(find.text('Local Scan v1.0.3'), findsOneWidget);
 
     // Toggle UI language to English via Settings 3-way segmented control.
     await tester.tap(find.text('EN'));
