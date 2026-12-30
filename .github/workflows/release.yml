@@ -1,4 +1,4 @@
-name: Release PureScan Android APKs
+name: Release Local Scan Android APKs
 
 on:
   push:
@@ -50,10 +50,10 @@ jobs:
         run: |
           TAG="${GITHUB_REF_NAME}"
           mkdir -p release_assets
-          cp build/app/outputs/flutter-apk/app-arm64-v8a-release.apk "release_assets/PureScan-${TAG}-android-arm64-v8a.apk"
-          cp build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk "release_assets/PureScan-${TAG}-android-armeabi-v7a.apk"
-          cp build/app/outputs/flutter-apk/app-release.apk "release_assets/PureScan-${TAG}-android-universal.apk"
-          (cd release_assets && sha256sum PureScan-*.apk > SHA256SUMS.txt)
+          cp build/app/outputs/flutter-apk/app-arm64-v8a-release.apk "release_assets/LocalScan-${TAG}-android-arm64-v8a.apk"
+          cp build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk "release_assets/LocalScan-${TAG}-android-armeabi-v7a.apk"
+          cp build/app/outputs/flutter-apk/app-release.apk "release_assets/LocalScan-${TAG}-android-universal.apk"
+          (cd release_assets && sha256sum LocalScan-*.apk > SHA256SUMS.txt)
           cat release_assets/SHA256SUMS.txt
 
       - name: Publish GitHub Release
@@ -63,27 +63,26 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           cat > release_notes.md <<EOF
-          ## 净扫 PureScan ${TAG}
+          ## Local Scan ${TAG}
 
-          无广告 · 默认 100% 无水印（支持中文自定义防盗水印） · 纯本地离线文档扫描 App。
+          无广告 · 默认 100% 无水印（支持中文自定义防盗水印） · 纯本地离线中英双语文档扫描 App。
+          Ad-Free · Zero Forced Watermark (Customizable) · 100% Offline Bilingual Document & Card Scanner.
 
-          ### 下载说明（Android 7.0+）
-          - **\`PureScan-${TAG}-android-arm64-v8a.apk\`（推荐）**：绝大多数近几年 64 位 Android 手机首选，体积约 20 MB。
-          - **\`PureScan-${TAG}-android-armeabi-v7a.apk\`**：老款 32 位 ARM Android 手机。
-          - **\`PureScan-${TAG}-android-universal.apk\`**：全架构通用安装包。
+          ### 更新亮点 | What's New
+          - **正式更名为 `Local Scan` 并升级中英双语体验**：自动跟随系统语言，首页右上角支持一键 `中 / EN` 切换，完整覆盖中英文系统组件与设置。
+          - **大幅升级自动四角切边与透视校准引擎**：新增多通道色差边缘、四边插值桌面去背景与内部填洞、最小外接旋转矩形、梯度引导霍夫 4 直线相交检测、外侧桌面纯净度评分及亚像素直线拟合角点求交，彻底解决**圆角卡片（身份证/银行卡/名片）、低对比度浅色桌面、杂乱背景与强阴影光照**下无法自动锁定四角的问题；裁切页新增一键「卡片识别 / Card Snap」按钮。
+          - **透视纵横比自动修正**：新增张正友透视矩形比例恢复算法，改善斜拍导致的扫描件压扁失真。
 
-          ### 隐私与权限审计
+          ### 下载说明 | Downloads (Android 7.0+)
+          - **\`LocalScan-${TAG}-android-arm64-v8a.apk\`（推荐 / Recommended）**：现代 64 位 Android 手机首选，体积约 20 MB。
+          - **\`LocalScan-${TAG}-android-armeabi-v7a.apk\`**：老款 32 位 ARM Android 手机 / Older 32-bit ARM devices.
+          - **\`LocalScan-${TAG}-android-universal.apk\`**：全架构通用安装包 / Universal APK.
+
+          ### 隐私与权限审计 | Privacy Verification
           由 GitHub Actions 从公开源码自动编译并经 \`aapt2 dump permissions\` 自动门禁校验：**零 \`INTERNET\` 权限**、零广告 SDK、零埋点与云端上传。
-
-          ### 核心功能
-          - 自动四角切边 + 2.4× 局部放大镜手动精调 + 8 自由度透视矫正
-          - 6 种端侧积分图滤镜（原图、智能增强、去阴影增白且保留红章原色、Sauvola 自适应黑白、灰度清晰、省墨打印）
-          - 中文自定义水印工作台（默认关闭，支持斜排平铺 / 居中印章 / 四角 / 白边声明、防 AI 去水印微扰动、模板保存）
-          - 身份证 / 证件正反面 1:1 A4 拼版模式
-          - 多页 PDF / 拼接长图 / 高清 JPG / 无损 PNG 导出
           EOF
           sed -i 's/^          //' release_notes.md
           gh release create "$TAG" \
-            --title "${TAG} — 净扫 PureScan" \
+            --title "${TAG} — Local Scan" \
             --notes-file release_notes.md \
             release_assets/*

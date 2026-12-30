@@ -103,8 +103,14 @@ class _IdCardComboScreenState extends State<IdCardComboScreen> {
     try {
       final pair = await SampleScanGenerator.generateIdCardSamples();
       // Auto-detect & deskew both sample cards cleanly with our real CV engine!
-      final frontQuad = await ImagePipeline.detectDocumentQuad(pair.front);
-      final backQuad = await ImagePipeline.detectDocumentQuad(pair.back);
+      final frontQuad = await ImagePipeline.detectDocumentQuad(
+        pair.front,
+        preferCardRatio: true,
+      );
+      final backQuad = await ImagePipeline.detectDocumentQuad(
+        pair.back,
+        preferCardRatio: true,
+      );
 
       final frontProc = await ImagePipeline.processScan(
         rawBytes: pair.front,

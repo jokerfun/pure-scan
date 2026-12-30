@@ -100,13 +100,27 @@ class ScanQuad {
         return angA.compareTo(angB);
       });
 
-    // Rotate cyclic order so index 0 is the point with minimum (x + y) -> top-left.
+    // Rotate cyclic order so index 0 is the true top-left corner relative to the
+    // quad's bounding box (normalizing x and y avoids mislabeling wide cards).
+    var minX = double.infinity, maxX = -double.infinity;
+    var minY = double.infinity, maxY = -double.infinity;
+    for (final p in sorted) {
+      if (p.x < minX) minX = p.x;
+      if (p.x > maxX) maxX = p.x;
+      if (p.y < minY) minY = p.y;
+      if (p.y > maxY) maxY = p.y;
+    }
+    final spanX = math.max(1e-6, maxX - minX);
+    final spanY = math.max(1e-6, maxY - minY);
+
     var tlIdx = 0;
-    var minSum = double.infinity;
+    var minScore = double.infinity;
     for (var i = 0; i < 4; i++) {
-      final sum = sorted[i].x + sorted[i].y;
-      if (sum < minSum) {
-        minSum = sum;
+      final nx = (sorted[i].x - minX) / spanX;
+      final ny = (sorted[i].y - minY) / spanY;
+      final score = nx + ny;
+      if (score < minScore) {
+        minScore = score;
         tlIdx = i;
       }
     }

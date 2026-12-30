@@ -11,10 +11,20 @@ import '../services/storage_service.dart';
 
 const _uuid = Uuid();
 
-/// Central reactive application state for PureScan.
+/// Language selection mode supporting automatic OS locale detection or explicit override.
+enum AppLanguageMode {
+  system,
+  zh,
+  en,
+}
+
+/// Central reactive application state for Local Scan.
 class AppController extends ChangeNotifier {
-  AppController({LocalVaultStorage? storage})
-      : _storage = storage ?? createLocalVaultStorage();
+  AppController({
+    LocalVaultStorage? storage,
+    AppLanguageMode initialLanguageMode = AppLanguageMode.system,
+  })  : _storage = storage ?? createLocalVaultStorage(),
+        _languageMode = initialLanguageMode;
 
   final LocalVaultStorage _storage;
 
@@ -23,7 +33,7 @@ class AppController extends ChangeNotifier {
   static const _keyPresets = 'purescan_custom_presets';
 
   bool _initialized = false;
-  bool _isZh = true;
+  AppLanguageMode _languageMode;
   ThemeMode _themeMode = ThemeMode.system;
   String _selectedFolder = 'all';
   String _searchQuery = '';
@@ -33,8 +43,25 @@ class AppController extends ChangeNotifier {
   List<WatermarkPreset> _customPresets = [];
 
   bool get initialized => _initialized;
-  bool get isZh => _isZh;
-  AppStrings get strings => AppStrings(_isZh);
+  AppLanguageMode get languageMode => _languageMode;
+
+  bool get isZh {
+    switch (_languageMode) {
+      case AppLanguageMode.zh:
+        return true;
+      case AppLanguageMode.en:
+        return false;
+      case AppLanguageMode.system:
+        final sysLang =
+            WidgetsBinding.instance.platformDispatcher.locale.languageCode;
+        return sysLang.toLowerCase().startsWith('zh');
+    }
+  }
+
+  Locale get activeLocale =>
+      isZh ? const Locale('zh', 'CN') : const Locale('en', 'US');
+
+  AppStrings get strings => AppStrings(isZh);
   ThemeMode get themeMode => _themeMode;
   String get selectedFolder => _selectedFolder;
   String get searchQuery => _searchQuery;
@@ -45,7 +72,7 @@ class AppController extends ChangeNotifier {
 
   List<WatermarkPreset> get allWatermarkPresets => [
         ..._customPresets,
-        ...WatermarkPreset.builtInPresets(isZh: _isZh),
+        ...WatermarkPreset.builtInPresets(isZh: isZh),
       ];
 
   static const List<String> folders = [
@@ -75,7 +102,10 @@ class AppController extends ChangeNotifier {
       final prefs = await SharedPreferences.getInstance();
       final savedLang = prefs.getString(_keyLocale);
       if (savedLang != null) {
-        _isZh = savedLang == 'zh';
+        _languageMode = AppLanguageMode.values.firstWhere(
+          (m) => m.name == savedLang,
+          orElse: () => AppLanguageMode.system,
+        );
       }
       final savedTheme = prefs.getString(_keyTheme);
       if (savedTheme != null) {
@@ -102,15 +132,21 @@ class AppController extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> setLanguage({required bool isZh}) async {
-    if (_isZh == isZh) return;
-    _isZh = isZh;
+  Future<void> setLanguageMode(AppLanguageMode mode) async {
+    if (_languageMode == mode) return;
+    _languageMode = mode;
     notifyListeners();
     try {
       final prefs = await SharedPreferences.getInstance();
-      await prefs.setString(_keyLocale, isZh ? 'zh' : 'en');
+      await prefs.setString(_keyLocale, mode.name);
     } catch (_) {}
   }
+
+  Future<void> setLanguage({required bool isZh}) =>
+      setLanguageMode(isZh ? AppLanguageMode.zh : AppLanguageMode.en);
+
+  Future<void> toggleLanguage() =>
+      setLanguageMode(isZh ? AppLanguageMode.en : AppLanguageMode.zh);
 
   Future<void> setThemeMode(ThemeMode mode) async {
     if (_themeMode == mode) return;
@@ -146,9 +182,9 @@ class AppController extends ChangeNotifier {
     final stamp =
         '${now.year}${now.month.toString().padLeft(2, '0')}${now.day.toString().padLeft(2, '0')}_${now.hour.toString().padLeft(2, '0')}${now.minute.toString().padLeft(2, '0')}';
     if (isIdCard) {
-      return _isZh ? '证件拼版_$stamp' : 'ID_Card_$stamp';
+      return isZh ? '证件拼版_$stamp' : 'ID_Card_$stamp';
     }
-    return _isZh ? '扫描文档_$stamp' : 'Scan_$stamp';
+    return isZh ? '扫描文档_$stamp' : 'Scan_$stamp';
   }
 
   /// Creates and saves a brand-new document.

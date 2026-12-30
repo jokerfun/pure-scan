@@ -484,7 +484,7 @@ class _DocumentDetailScreenState extends State<DocumentDetailScreen> {
                   child: Row(
                     children: [
                       IconButton(
-                        tooltip: 'Move left',
+                        tooltip: s.movePageLeft,
                         icon: const Icon(Icons.chevron_left_rounded, size: 20),
                         onPressed: safeIndex > 0
                             ? () async {
@@ -563,7 +563,7 @@ class _DocumentDetailScreenState extends State<DocumentDetailScreen> {
                         ),
                       ),
                       IconButton(
-                        tooltip: 'Move right',
+                        tooltip: s.movePageRight,
                         icon: const Icon(Icons.chevron_right_rounded, size: 20),
                         onPressed: safeIndex < doc.pages.length - 1
                             ? () async {

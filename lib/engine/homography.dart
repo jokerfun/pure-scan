@@ -107,6 +107,66 @@ class HomographyMatrix {
   }
 }
 
+/// Estimates the true aspect ratio (width / height) of a photographed rectangle
+/// using Zhang's closed-form projective formula (compensating for camera tilt
+/// foreshortening), falling back cleanly to edge-length ratios when fronto-parallel.
+double estimateProjectiveAspectRatio({
+  required Point2D tl,
+  required Point2D tr,
+  required Point2D br,
+  required Point2D bl,
+  required double cx,
+  required double cy,
+  required double focalLength,
+}) {
+  final naiveW = (tl.distanceTo(tr) + bl.distanceTo(br)) * 0.5;
+  final naiveH = (tl.distanceTo(bl) + tr.distanceTo(br)) * 0.5;
+  final naiveRatio = naiveW / math.max(1.0, naiveH);
+
+  // Express 4 corners in camera-centered coordinates (m1=TL, m2=TR, m3=BL, m4=BR).
+  final m1x = tl.x - cx, m1y = tl.y - cy;
+  final m2x = tr.x - cx, m2y = tr.y - cy;
+  final m3x = bl.x - cx, m3y = bl.y - cy;
+  final m4x = br.x - cx, m4y = br.y - cy;
+
+  // Solve k2, k3 from the projective parallelogram identity:
+  // m1 + k4*m4 = k2*m2 + k3*m3 (normalized with k1 = 1).
+  double det2(double a, double b, double c, double d) => a * d - b * c;
+
+  final denom = det2(m2x - m4x, m3x - m4x, m2y - m4y, m3y - m4y);
+  if (denom.abs() < 1e-4) return naiveRatio;
+
+  final k2 = det2(m1x - m4x, m3x - m4x, m1y - m4y, m3y - m4y) / denom;
+  final k3 = det2(m2x - m4x, m1x - m4x, m2y - m4y, m1y - m4y) / denom;
+
+  // Near fronto-parallel (k2 ≈ 1 and k3 ≈ 1): naive ratio is already exact.
+  if ((k2 - 1.0).abs() < 0.03 && (k3 - 1.0).abs() < 0.03) {
+    return naiveRatio;
+  }
+  if (k2 <= 0.1 || k3 <= 0.1 || k2 > 5.0 || k3 > 5.0) {
+    return naiveRatio;
+  }
+
+  // Edge 3D direction vectors u = k2*M2 - M1 and v = k3*M3 - M1 with M_i = (m_ix, m_iy, f).
+  final ux = k2 * m2x - m1x;
+  final uy = k2 * m2y - m1y;
+  final uz = (k2 - 1.0) * focalLength;
+
+  final vx = k3 * m3x - m1x;
+  final vy = k3 * m3y - m1y;
+  final vz = (k3 - 1.0) * focalLength;
+
+  final uNormSq = ux * ux + uy * uy + uz * uz;
+  final vNormSq = vx * vx + vy * vy + vz * vz;
+  if (uNormSq < 1.0 || vNormSq < 1.0) return naiveRatio;
+
+  final est = math.sqrt(uNormSq / vNormSq);
+  if (!est.isFinite || est <= 0.15 || est > 5.0) return naiveRatio;
+
+  // Guard against focal-length uncertainty by bounding within plausible perspective range.
+  return est.clamp(naiveRatio * 0.58, naiveRatio * 1.72);
+}
+
 /// Computes destination `(width, height)` for perspective warping a [quad].
 ({int width, int height}) computeWarpOutputSize({
   required int srcWidth,
@@ -127,12 +187,22 @@ class HomographyMatrix {
   estW = estW.clamp(64.0, maxDimension.toDouble());
   estH = estH.clamp(64.0, maxDimension.toDouble());
 
-  if (forcedAspectRatio != null && forcedAspectRatio > 0) {
-    // Preserve approximate area while enforcing the requested aspect ratio.
-    final area = estW * estH;
-    estW = math.sqrt(area * forcedAspectRatio);
-    estH = estW / forcedAspectRatio;
-  }
+  final double targetRatio = (forcedAspectRatio != null && forcedAspectRatio > 0)
+      ? forcedAspectRatio
+      : estimateProjectiveAspectRatio(
+          tl: tl,
+          tr: tr,
+          br: br,
+          bl: bl,
+          cx: srcWidth * 0.5,
+          cy: srcHeight * 0.5,
+          focalLength: math.max(srcWidth, srcHeight) * 1.15,
+        );
+
+  // Preserve visual pixel area while applying the perspective-corrected or locked ratio.
+  final area = estW * estH;
+  estW = math.sqrt(area * targetRatio);
+  estH = estW / targetRatio;
 
   final largest = math.max(estW, estH);
   if (largest > maxDimension) {

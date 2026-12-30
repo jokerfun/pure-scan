@@ -1,6 +1,6 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <!--
-        PureScan Privacy Guarantee:
+        Local Scan Privacy Guarantee:
         - NO android.permission.INTERNET in release builds (100% offline on-device processing).
         - NO AD_ID, NO analytics, NO tracking permissions.
         - Camera feature is marked optional so tablets without a rear camera can still import gallery photos.
@@ -9,7 +9,7 @@
     <uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />
 
     <application
-        android:label="净扫 PureScan"
+        android:label="Local Scan"
         android:name="${applicationName}"
         android:icon="@mipmap/ic_launcher"
         android:allowBackup="false">

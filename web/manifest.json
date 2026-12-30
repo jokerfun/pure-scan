@@ -1,11 +1,11 @@
 {
-    "name": "净扫 PureScan — 文档扫描",
-    "short_name": "净扫",
+    "name": "Local Scan — Offline Document Scanner",
+    "short_name": "Local Scan",
     "start_url": ".",
     "display": "standalone",
     "background_color": "#F6F5F0",
     "theme_color": "#0F766E",
-    "description": "无广告、默认无水印（支持中文自定义防盗水印）、纯离线手机端文档扫描应用",
+    "description": "Local Scan — 无广告、默认无水印（可自定义）、纯本地离线文档扫描 | Ad-free, offline document scanner",
     "orientation": "portrait-primary",
     "prefer_related_applications": false,
     "icons": [

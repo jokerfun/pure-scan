@@ -7,13 +7,13 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
 	<key>CFBundleDisplayName</key>
-	<string>净扫 PureScan</string>
+	<string>Local Scan</string>
 	<key>NSCameraUsageDescription</key>
-	<string>需要访问相机以拍摄扫描文档与证件，所有图像处理均在本地离线完成。</string>
+	<string>Local Scan needs camera access to scan documents and cards completely offline on your device. / 需要访问相机以离线扫描文档与证件。</string>
 	<key>NSPhotoLibraryUsageDescription</key>
-	<string>需要访问相册以导入需要切边扫描或加水印的图片，所有数据绝不上传。</string>
+	<string>Local Scan needs photo library access to import images for offline scanning. / 需要访问相册以本地导入扫描图片。</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
-	<string>需要访问相册以保存你导出的无广告扫描图片。</string>
+	<string>Local Scan needs photo library access to save your exported scans. / 需要访问相册以保存导出的扫描件。</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>
@@ -21,7 +21,7 @@
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
-	<string>pure_scan</string>
+	<string>Local Scan</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>

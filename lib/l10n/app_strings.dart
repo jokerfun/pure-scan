@@ -7,9 +7,11 @@ class AppStrings {
 
   final bool isZh;
 
-  String get appName => isZh ? '净扫 PureScan' : 'PureScan';
+  String get appName => 'Local Scan';
   String get appTagline =>
       isZh ? '无广告 · 默认零水印 · 纯本地离线' : 'No Ads · Zero Forced Watermark · Offline';
+  String get langToggleLabel => isZh ? 'EN' : '中文';
+  String get langToggleTooltip => isZh ? 'Switch to English' : '切换为简体中文';
 
   // Home screen
   String get searchHint => isZh ? '搜索文档名称或分类...' : 'Search documents or folders...';
@@ -60,13 +62,14 @@ class AppStrings {
       ? '拖动四角或边中点精准对齐，支持实时放大镜'
       : 'Drag any corner or edge midpoint with live loupe';
   String get autoDetect => isZh ? '自动识别' : 'Auto Detect';
+  String get cardDetect => isZh ? '卡片识别' : 'Card Snap';
   String get fullFrame => isZh ? '全图' : 'Full';
   String get rotate90 => isZh ? '旋转' : 'Rotate';
   String get nextStep => isZh ? '下一步：增强' : 'Next: Enhance';
   String get aspectAuto => isZh ? '自适应比例' : 'Auto Ratio';
   String get aspectA4 => isZh ? 'A4 竖版' : 'A4 Portrait';
   String get aspectA4Land => isZh ? 'A4 横版' : 'A4 Land';
-  String get aspectIdCard => isZh ? '身份证比例' : 'ID Card';
+  String get aspectIdCard => isZh ? '卡片 / 证件' : 'ID / Card';
   String get aspectLetter => isZh ? 'Letter' : 'Letter';
 
   String aspectLabel(AspectRatioLock lock) {
@@ -172,6 +175,8 @@ class AppStrings {
   String get moveFolder => isZh ? '移动分类' : 'Change Folder';
   String get deleteDoc => isZh ? '删除文档' : 'Delete Document';
   String get deletePage => isZh ? '删除当前页' : 'Delete Page';
+  String get movePageLeft => isZh ? '前移一页' : 'Move Page Left';
+  String get movePageRight => isZh ? '后移一页' : 'Move Page Right';
   String get confirmDelete => isZh ? '确认删除' : 'Confirm Delete';
   String get cancel => isZh ? '取消' : 'Cancel';
   String get confirm => isZh ? '确定' : 'Confirm';
@@ -213,6 +218,7 @@ class AppStrings {
   String get editWatermarkInline => isZh ? '设置水印' : 'Configure';
   String get exportAndShareBtn => isZh ? '生成并分享 / 下载' : 'Export & Share';
   String get saveLocalOnlyBtn => isZh ? '仅保存到本地' : 'Save Locally';
+  String get exportFailed => isZh ? '导出失败' : 'Export failed';
   String exportSuccess(String info) => isZh ? '导出成功：$info' : 'Exported: $info';
 
   // Settings & Privacy Audit
@@ -221,7 +227,8 @@ class AppStrings {
   String get privacyAuditBody => isZh
       ? '• Android 正式版清单不申请 INTERNET 权限\n• 零广告 SDK、零埋点分析、零云端上传\n• 默认导出 100% 无水印，绝不植入软件 Logo\n• 所有扫描件与自定义水印模板仅保存在你的手机本地'
       : '• Release Android manifest requests ZERO INTERNET permission\n• Zero ad SDKs, zero analytics, zero cloud uploads\n• Default exports are 100% watermark-free with zero app branding\n• All scans and custom watermark templates stay strictly on-device';
-  String get languageLabel => isZh ? '界面语言' : 'Language';
+  String get languageLabel => isZh ? '界面语言 (中英双语)' : 'Language (Bilingual)';
+  String get languageSystem => isZh ? '跟随系统' : 'Auto';
   String get themeLabel => isZh ? '外观主题' : 'Appearance';
   String get themeSystem => isZh ? '跟随系统' : 'System';
   String get themeLight => isZh ? '纸感浅色' : 'Light';
@@ -233,4 +240,5 @@ class AppStrings {
   String get clearAllData => isZh ? '清空本地扫描数据' : 'Clear All Local Scans';
   String get clearAllConfirm =>
       isZh ? '将永久删除本机保存的所有扫描文档（不会影响已导出的文件），确定继续？' : 'Permanently delete all scans stored inside the app vault?';
+  String get appVersionLabel => isZh ? '版本信息' : 'Version';
 }

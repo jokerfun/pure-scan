@@ -69,18 +69,48 @@ class SettingsScreen extends StatelessWidget {
               Card(
                 child: Column(
                   children: [
-                    ListTile(
-                      leading: const Icon(Icons.language_rounded),
-                      title: Text(s.languageLabel),
-                      trailing: SegmentedButton<bool>(
-                        showSelectedIcon: false,
-                        segments: const [
-                          ButtonSegment(value: true, label: Text('中文')),
-                          ButtonSegment(value: false, label: Text('EN')),
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 12, 16, 14),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            children: [
+                              const Icon(Icons.language_rounded, size: 22),
+                              const SizedBox(width: 14),
+                              Expanded(
+                                child: Text(
+                                  s.languageLabel,
+                                  style: const TextStyle(fontSize: 15),
+                                ),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 10),
+                          SizedBox(
+                            width: double.infinity,
+                            child: SegmentedButton<AppLanguageMode>(
+                              showSelectedIcon: false,
+                              segments: [
+                                ButtonSegment(
+                                  value: AppLanguageMode.system,
+                                  label: Text(s.languageSystem),
+                                ),
+                                const ButtonSegment(
+                                  value: AppLanguageMode.zh,
+                                  label: Text('中文'),
+                                ),
+                                const ButtonSegment(
+                                  value: AppLanguageMode.en,
+                                  label: Text('EN'),
+                                ),
+                              ],
+                              selected: {controller.languageMode},
+                              onSelectionChanged: (set) =>
+                                  controller.setLanguageMode(set.first),
+                            ),
+                          ),
                         ],
-                        selected: {controller.isZh},
-                        onSelectionChanged: (set) =>
-                            controller.setLanguage(isZh: set.first),
                       ),
                     ),
                     const Divider(height: 1),
@@ -178,7 +208,7 @@ class SettingsScreen extends StatelessWidget {
 
               const SizedBox(height: 18),
 
-              // Local Storage Management
+              // Local Storage & Version
               Card(
                 child: Column(
                   children: [
@@ -190,6 +220,19 @@ class SettingsScreen extends StatelessWidget {
                         style: TextStyle(
                           fontWeight: FontWeight.w700,
                           color: cs.primary,
+                        ),
+                      ),
+                    ),
+                    const Divider(height: 1),
+                    ListTile(
+                      leading: const Icon(Icons.info_outline_rounded),
+                      title: Text(s.appVersionLabel),
+                      trailing: Text(
+                        'Local Scan v1.0.1',
+                        style: TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w600,
+                          color: cs.onSurfaceVariant,
                         ),
                       ),
                     ),

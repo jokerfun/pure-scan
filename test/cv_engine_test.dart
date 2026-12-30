@@ -1,4 +1,5 @@
 import 'dart:math' as math;
+import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:image/image.dart' as img;
@@ -8,6 +9,208 @@ import 'package:pure_scan/engine/homography.dart';
 import 'package:pure_scan/models/scan_filter.dart';
 import 'package:pure_scan/models/scan_quad.dart';
 import 'package:pure_scan/services/sample_generator.dart';
+
+/// Projects [card] onto a synthetic desk canvas of size [w] x [h] at [targetQuad],
+/// optionally adding rounded corners, uneven lighting gradients, and desk clutter.
+img.Image _renderSyntheticScene({
+  required img.Image card,
+  required int w,
+  required int h,
+  required ScanQuad targetQuad,
+  required ({int r, int g, int b}) deskColor,
+  bool roundedCardCorners = false,
+  bool unevenLightingGradient = false,
+  bool addDeskClutter = false,
+  int deskNoise = 4,
+}) {
+  final rgba = Uint8List(w * h * 4);
+  for (var y = 0; y < h; y++) {
+    for (var x = 0; x < w; x++) {
+      final p = (y * w + x) * 4;
+      final grain =
+          ((math.sin(x * 0.05 + y * 0.03) + math.cos(y * 0.09)) * deskNoise)
+              .round();
+      var r = (deskColor.r + grain).toDouble();
+      var g = (deskColor.g + grain).toDouble();
+      var b = (deskColor.b + grain).toDouble();
+      if (unevenLightingGradient) {
+        final f = 0.56 + 0.52 * (1.0 - x / w);
+        r *= f;
+        g *= f;
+        b *= f;
+      }
+      rgba[p] = r.round().clamp(0, 255);
+      rgba[p + 1] = g.round().clamp(0, 255);
+      rgba[p + 2] = b.round().clamp(0, 255);
+      rgba[p + 3] = 255;
+    }
+  }
+
+  final scene = img.Image.fromBytes(
+    width: w,
+    height: h,
+    bytes: rgba.buffer,
+    numChannels: 4,
+    order: img.ChannelOrder.rgba,
+  );
+
+  if (addDeskClutter) {
+    // Dark keyboard bar near top edge & coffee mug coaster in top-left corner.
+    img.fillRect(
+      scene,
+      x1: (w * 0.08).round(),
+      y1: 0,
+      x2: (w * 0.92).round(),
+      y2: (h * 0.07).round(),
+      color: img.ColorRgb8(36, 38, 44),
+    );
+    img.fillCircle(
+      scene,
+      x: (w * 0.12).round(),
+      y: (h * 0.88).round(),
+      radius: (w * 0.08).round(),
+      color: img.ColorRgb8(58, 42, 34),
+    );
+    // Thin USB cable across bottom-right corner.
+    img.drawLine(
+      scene,
+      x1: (w * 0.72).round(),
+      y1: h - 1,
+      x2: w - 1,
+      y2: (h * 0.78).round(),
+      color: img.ColorRgb8(28, 30, 34),
+      thickness: 4,
+    );
+  }
+
+  final dstCorners = <Point2D>[
+    Point2D(targetQuad.topLeft.x * (w - 1), targetQuad.topLeft.y * (h - 1)),
+    Point2D(targetQuad.topRight.x * (w - 1), targetQuad.topRight.y * (h - 1)),
+    Point2D(
+      targetQuad.bottomRight.x * (w - 1),
+      targetQuad.bottomRight.y * (h - 1),
+    ),
+    Point2D(
+      targetQuad.bottomLeft.x * (w - 1),
+      targetQuad.bottomLeft.y * (h - 1),
+    ),
+  ];
+  final srcCorners = <Point2D>[
+    const Point2D(0, 0),
+    Point2D((card.width - 1).toDouble(), 0),
+    Point2D((card.width - 1).toDouble(), (card.height - 1).toDouble()),
+    Point2D(0, (card.height - 1).toDouble()),
+  ];
+
+  final invH = HomographyMatrix.solve(dstCorners, srcCorners)!;
+  final sceneRgba = scene.getBytes(order: img.ChannelOrder.rgba);
+  final cardRgba = card.getBytes(order: img.ChannelOrder.rgba);
+  final cw = card.width;
+  final ch = card.height;
+  final cornerRadius = math.min(cw, ch) * 0.075;
+
+  bool insideRoundedCard(double u, double v) {
+    if (!roundedCardCorners) return true;
+    final dxL = cornerRadius - u;
+    final dxR = u - (cw - 1 - cornerRadius);
+    final dyT = cornerRadius - v;
+    final dyB = v - (ch - 1 - cornerRadius);
+    if (dxL > 0 && dyT > 0) return dxL * dxL + dyT * dyT <= cornerRadius * cornerRadius;
+    if (dxR > 0 && dyT > 0) return dxR * dxR + dyT * dyT <= cornerRadius * cornerRadius;
+    if (dxL > 0 && dyB > 0) return dxL * dxL + dyB * dyB <= cornerRadius * cornerRadius;
+    if (dxR > 0 && dyB > 0) return dxR * dxR + dyB * dyB <= cornerRadius * cornerRadius;
+    return true;
+  }
+
+  for (var y = 0; y < h; y++) {
+    for (var x = 0; x < w; x++) {
+      final pt = invH.transform(x.toDouble(), y.toDouble());
+      if (pt.x >= 0 &&
+          pt.x <= cw - 1 &&
+          pt.y >= 0 &&
+          pt.y <= ch - 1 &&
+          insideRoundedCard(pt.x, pt.y)) {
+        final si = (pt.y.floor() * cw + pt.x.floor()) * 4;
+        var r = cardRgba[si].toDouble();
+        var g = cardRgba[si + 1].toDouble();
+        var b = cardRgba[si + 2].toDouble();
+        if (unevenLightingGradient) {
+          final f = 0.56 + 0.52 * (1.0 - x / w);
+          r *= f;
+          g *= f;
+          b *= f;
+        }
+        final di = (y * w + x) * 4;
+        sceneRgba[di] = r.round().clamp(0, 255);
+        sceneRgba[di + 1] = g.round().clamp(0, 255);
+        sceneRgba[di + 2] = b.round().clamp(0, 255);
+      }
+    }
+  }
+
+  return img.Image.fromBytes(
+    width: w,
+    height: h,
+    bytes: sceneRgba.buffer,
+    numChannels: 4,
+    order: img.ChannelOrder.rgba,
+  );
+}
+
+img.Image _buildDetailedIdCard({
+  required ({int r, int g, int b}) baseColor,
+  required ({int r, int g, int b}) headerColor,
+  required ({int r, int g, int b}) textColor,
+}) {
+  final card = img.Image(width: 520, height: 328);
+  img.fill(card, color: img.ColorRgb8(baseColor.r, baseColor.g, baseColor.b));
+  img.fillRect(
+    card,
+    x1: 0,
+    y1: 0,
+    x2: 520,
+    y2: 64,
+    color: img.ColorRgb8(headerColor.r, headerColor.g, headerColor.b),
+  );
+  // Dark portrait box & text stripes inside the card (this used to split naive Otsu!).
+  img.fillRect(
+    card,
+    x1: 356,
+    y1: 88,
+    x2: 486,
+    y2: 248,
+    color: img.ColorRgb8(45, 58, 74),
+  );
+  for (final y in [96, 134, 172, 210, 272]) {
+    img.fillRect(
+      card,
+      x1: 32,
+      y1: y,
+      x2: y == 272 ? 420 : 300,
+      y2: y + 14,
+      color: img.ColorRgb8(textColor.r, textColor.g, textColor.b),
+    );
+  }
+  return card;
+}
+
+void _expectQuadClose(
+  ScanQuad detected,
+  ScanQuad expected, {
+  double maxCornerError = 0.045,
+  required String scenario,
+}) {
+  expect(detected.isConvex, isTrue, reason: '$scenario must be convex');
+  for (var i = 0; i < 4; i++) {
+    final err = detected.corners[i].distanceTo(expected.corners[i]);
+    expect(
+      err,
+      lessThan(maxCornerError),
+      reason:
+          '[$scenario] Corner $i expected ${expected.corners[i]}, got ${detected.corners[i]} (err=${err.toStringAsFixed(4)})',
+    );
+  }
+}
 
 void main() {
   group('ScanQuad & Homography', () {
@@ -67,34 +270,229 @@ void main() {
       final ratio = warped.width / warped.height;
       expect(ratio, closeTo(210.0 / 297.0, 0.02));
     });
+
+    test('estimateProjectiveAspectRatio compensates foreshortened tilted sheet', () {
+      // Simulate an A4 portrait sheet tilted backward (top edge noticeably narrower than bottom).
+      final ratio = estimateProjectiveAspectRatio(
+        tl: const Point2D(230, 180),
+        tr: const Point2D(770, 180),
+        br: const Point2D(880, 920),
+        bl: const Point2D(120, 920),
+        cx: 500,
+        cy: 600,
+        focalLength: 1380,
+      );
+      // Naive width/height would be ~650/740 = 0.88 (squashed); projective estimate restores taller portrait ratio!
+      expect(ratio, lessThan(0.84));
+      expect(ratio, greaterThan(0.55));
+    });
   });
 
-  group('DocumentEdgeDetector', () {
-    test('detects crooked synthetic document corners accurately', () async {
+  group('DocumentEdgeDetector v2 — Real-World Documents & Cards', () {
+    test('1. Crooked A4 document with diagonal shadow on dark wood desk', () async {
       final sampleBytes =
           await SampleScanGenerator.generateCrookedDocumentSample();
       final decoded = img.decodeImage(sampleBytes)!;
 
       final detected = DocumentEdgeDetector.detect(decoded);
-      expect(detected.isConvex, isTrue);
+      _expectQuadClose(
+        detected,
+        const ScanQuad(
+          topLeft: Point2D(0.14, 0.11),
+          topRight: Point2D(0.89, 0.08),
+          bottomRight: Point2D(0.84, 0.91),
+          bottomLeft: Point2D(0.09, 0.87),
+        ),
+        maxCornerError: 0.04,
+        scenario: 'Crooked A4 Document',
+      );
+    });
 
-      // Expected ground truth corners used in SampleScanGenerator.
+    test('2. Small rounded-corner ID card (~13% area) in portrait phone photo (no card hint)', () {
+      final card = _buildDetailedIdCard(
+        baseColor: (r: 234, g: 244, b: 250),
+        headerColor: (r: 18, g: 82, b: 130),
+        textColor: (r: 28, g: 36, b: 48),
+      );
       const gt = ScanQuad(
-        topLeft: Point2D(0.14, 0.11),
-        topRight: Point2D(0.89, 0.08),
-        bottomRight: Point2D(0.84, 0.91),
-        bottomLeft: Point2D(0.09, 0.87),
+        topLeft: Point2D(0.24, 0.36),
+        topRight: Point2D(0.75, 0.34),
+        bottomRight: Point2D(0.77, 0.60),
+        bottomLeft: Point2D(0.23, 0.62),
+      );
+      final scene = _renderSyntheticScene(
+        card: card,
+        w: 720,
+        h: 960,
+        targetQuad: gt,
+        deskColor: (r: 120, g: 108, b: 96),
+        roundedCardCorners: true,
       );
 
-      for (var i = 0; i < 4; i++) {
-        final err = detected.corners[i].distanceTo(gt.corners[i]);
-        expect(
-          err,
-          lessThan(0.06),
-          reason:
-              'Corner $i expected near ${gt.corners[i]}, got ${detected.corners[i]} (err=$err)',
-        );
+      final detected = DocumentEdgeDetector.detect(scene);
+      _expectQuadClose(
+        detected,
+        gt,
+        maxCornerError: 0.045,
+        scenario: 'Small Rounded ID Card',
+      );
+    });
+
+    test('3. Light-cyan rounded ID card on light beige desk (low luminance contrast)', () {
+      final card = _buildDetailedIdCard(
+        baseColor: (r: 214, g: 236, b: 246),
+        headerColor: (r: 30, g: 110, b: 164),
+        textColor: (r: 30, g: 40, b: 54),
+      );
+      const gt = ScanQuad(
+        topLeft: Point2D(0.16, 0.28),
+        topRight: Point2D(0.84, 0.25),
+        bottomRight: Point2D(0.86, 0.72),
+        bottomLeft: Point2D(0.14, 0.75),
+      );
+      final scene = _renderSyntheticScene(
+        card: card,
+        w: 840,
+        h: 640,
+        targetQuad: gt,
+        // Similar luminance (~212) to the card (~231), differing in warm beige vs cool cyan!
+        deskColor: (r: 222, g: 210, b: 192),
+        roundedCardCorners: true,
+      );
+
+      final detected = DocumentEdgeDetector.detect(scene);
+      _expectQuadClose(
+        detected,
+        gt,
+        maxCornerError: 0.045,
+        scenario: 'Light Card on Light Beige Desk',
+      );
+    });
+
+    test('4. Dark navy bank card with gold chip on bright white desk', () {
+      final card = img.Image(width: 520, height: 328);
+      img.fill(card, color: img.ColorRgb8(24, 42, 78));
+      // Gold EMV chip + light embossed numbers
+      img.fillRect(card, x1: 64, y1: 112, x2: 144, y2: 174, color: img.ColorRgb8(226, 188, 72));
+      img.fillRect(card, x1: 54, y1: 210, x2: 460, y2: 234, color: img.ColorRgb8(232, 238, 246));
+      img.fillRect(card, x1: 54, y1: 256, x2: 260, y2: 274, color: img.ColorRgb8(186, 200, 220));
+
+      const gt = ScanQuad(
+        topLeft: Point2D(0.20, 0.30),
+        topRight: Point2D(0.81, 0.27),
+        bottomRight: Point2D(0.83, 0.70),
+        bottomLeft: Point2D(0.18, 0.73),
+      );
+      final scene = _renderSyntheticScene(
+        card: card,
+        w: 840,
+        h: 640,
+        targetQuad: gt,
+        deskColor: (r: 236, g: 234, b: 228),
+        roundedCardCorners: true,
+      );
+
+      final detected = DocumentEdgeDetector.detect(scene);
+      _expectQuadClose(
+        detected,
+        gt,
+        maxCornerError: 0.045,
+        scenario: 'Dark Bank Card on White Desk',
+      );
+    });
+
+    test('5. Tilted ID card on cluttered desk (keyboard + mug + cable in frame)', () {
+      final card = _buildDetailedIdCard(
+        baseColor: (r: 238, g: 245, b: 252),
+        headerColor: (r: 16, g: 88, b: 132),
+        textColor: (r: 26, g: 34, b: 46),
+      );
+      const gt = ScanQuad(
+        topLeft: Point2D(0.22, 0.32),
+        topRight: Point2D(0.79, 0.28),
+        bottomRight: Point2D(0.82, 0.67),
+        bottomLeft: Point2D(0.20, 0.71),
+      );
+      final scene = _renderSyntheticScene(
+        card: card,
+        w: 800,
+        h: 800,
+        targetQuad: gt,
+        deskColor: (r: 142, g: 122, b: 102),
+        roundedCardCorners: true,
+        addDeskClutter: true,
+      );
+
+      final detected = DocumentEdgeDetector.detect(scene);
+      _expectQuadClose(
+        detected,
+        gt,
+        maxCornerError: 0.05,
+        scenario: 'ID Card on Cluttered Desk',
+      );
+    });
+
+    test('6. White document under severe left-to-right lamp lighting gradient', () {
+      final page = img.Image(width: 560, height: 780);
+      img.fill(page, color: img.ColorRgb8(246, 245, 240));
+      for (var y = 80; y < 700; y += 34) {
+        img.fillRect(page, x1: 54, y1: y, x2: 500, y2: y + 8, color: img.ColorRgb8(40, 44, 52));
       }
+
+      const gt = ScanQuad(
+        topLeft: Point2D(0.17, 0.14),
+        topRight: Point2D(0.84, 0.11),
+        bottomRight: Point2D(0.87, 0.87),
+        bottomLeft: Point2D(0.13, 0.89),
+      );
+      final scene = _renderSyntheticScene(
+        card: page,
+        w: 760,
+        h: 980,
+        targetQuad: gt,
+        deskColor: (r: 118, g: 102, b: 86),
+        unevenLightingGradient: true,
+      );
+
+      final detected = DocumentEdgeDetector.detect(scene);
+      _expectQuadClose(
+        detected,
+        gt,
+        maxCornerError: 0.045,
+        scenario: 'Document Under Severe Lighting Gradient',
+      );
+    });
+
+    test('7. SampleScanGenerator ID card front & back both detect accurately', () async {
+      final pair = await SampleScanGenerator.generateIdCardSamples();
+      final frontImg = img.decodeImage(pair.front)!;
+      final backImg = img.decodeImage(pair.back)!;
+
+      final frontQuad = DocumentEdgeDetector.detect(frontImg, preferCardRatio: true);
+      final backQuad = DocumentEdgeDetector.detect(backImg, preferCardRatio: true);
+
+      _expectQuadClose(
+        frontQuad,
+        const ScanQuad(
+          topLeft: Point2D(0.11, 0.14),
+          topRight: Point2D(0.87, 0.10),
+          bottomRight: Point2D(0.90, 0.86),
+          bottomLeft: Point2D(0.13, 0.89),
+        ),
+        maxCornerError: 0.04,
+        scenario: 'Sample ID Front',
+      );
+      _expectQuadClose(
+        backQuad,
+        const ScanQuad(
+          topLeft: Point2D(0.12, 0.12),
+          topRight: Point2D(0.89, 0.15),
+          bottomRight: Point2D(0.87, 0.88),
+          bottomLeft: Point2D(0.10, 0.85),
+        ),
+        maxCornerError: 0.04,
+        scenario: 'Sample ID Back',
+      );
     });
   });
 
@@ -114,7 +512,6 @@ void main() {
         const ScanAdjustments(filter: ScanFilterType.deshadow),
       );
 
-      // Check bottom-right shadow region becomes bright paper while still containing red seal pixels.
       var brightWhiteCount = 0;
       var redSealPixels = 0;
       final rgba = result.getBytes(order: img.ChannelOrder.rgba);

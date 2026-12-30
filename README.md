@@ -1,56 +1,58 @@
-# 净扫 PureScan
+# Local Scan
 
 > **无广告 · 默认零水印（支持中文自定义防盗水印） · 纯本地离线文档扫描 App**
 >
-> 基于 Flutter 构建，一套代码覆盖 **Android / iOS / Web (PWA)**，所有计算机视觉处理、增强滤镜、水印渲染与 PDF 导出均 100% 在本机离线运行。
+> **Ad-Free · Zero Forced Watermark (Customizable) · 100% Offline Mobile Document & Card Scanner**
+>
+> Built with Flutter for **Android / iOS / Web (PWA)** — bilingual **简体中文 / English** interface, all computer vision, image enhancement, watermarking, and PDF export run strictly on-device.
 
-## 核心特性
+---
 
-### 1. 零广告 · 零强制水印 · 零云端上传
-- **Android 正式版不申请 `INTERNET` 权限**，操作系统层面保证文档绝不上传。
-- **零广告 SDK、零埋点分析、零登录弹窗**。
-- **默认导出 100% 无水印**：绝不注入任何软件 Logo、推广页脚或隐形标识。
+## 核心特性 | Key Features
 
-### 2. 端侧自研计算机视觉流水线（Pure Dart + Isolate 多线程）
-- **自动文档四角检测 (`DocumentEdgeDetector`)**：5×5 高斯平滑 + Otsu 亮纸分割 / Sobel 边缘轮廓双路融合 + 凸包四边形逼近，自动锁定倾斜纸张边缘。
-- **交互式裁切与放大镜 (`QuadCropOverlay`)**：支持拖拽四角及四边中点，拖动时实时显示 2.4× 圆形局部放大镜精准对焦；支持 90° 旋转、全图与比例锁定（自适应 / A4 竖横 / 身份证 85.6×54mm / Letter）。
-- **精确 8 自由度透视矫正 (`HomographyMatrix`)**：高斯消元法求解逆单应矩阵 + 双线性插值展开无畸变扫描件。
-- **6 种专业文档滤镜 (`DocumentFilters`)**：
-  - `原图`、`智能增强`、`去阴影增白`（积分图光照除法，**保留红色公章与蓝色签字原色**）、`黑白扫描`（Sauvola/Bradley 积分图自适应阈值）、`灰度清晰`（2%–98% 自动色阶拉伸）、`省墨打印`。
+### 1. 零广告 · 零网络权限 · 默认零水印 | Zero Ads · Zero Network · Clean by Default
+- **Android 正式版不申请 `INTERNET` 权限**（CI 构建含 `aapt2` 自动门禁校验），操作系统级保证文档绝不离机。
+- Release Android APKs declare **ZERO `INTERNET` permission** (verified automatically in CI via `aapt2`), zero ad SDKs, and zero telemetry.
+- 默认导出 **100% 无水印**，绝不植入软件 Logo 或推广页脚 / Exports are **100% watermark-free by default**.
 
-### 3. 专业自定义水印工作台（全中文支持）
-- 默认**完全关闭**；需要时可随时开启并实时所见即所得预览。
-- **完整支持中文/英文/符号/日期自动附加**，直接通过 Canvas 高 DPI 渲染后嵌入图片与 PDF，彻底解决传统开源 PDF 工具（仅支持 WinAnsi 拉丁字体）无法写入中文水印的痛点。
-- **4 种排版模式**：全屏斜排交错平铺、居中印章、四角标记、白边防伪声明。
-- **自由微调**：透明度、字号、旋转角度、平铺间距、色板、**防 AI 去水印微扰动**（确定性错落角度与位移）。
-- 内置银行开户、租房备案、入职社保、机密文件、白边声明 5 套常用模板，支持保存与管理个人自定义模板。
+### 2. 多策略端侧视觉引擎（文档 & 卡片高精度四角校准）| Multi-Strategy Edge & Card Detection
+- **多通道色差 + 真实 Canny 边缘**：融合 RGB 与亮度梯度、四边插值桌面背景色差模型及边界洪泛内部填洞，解决卡片内深色头像/芯片/标题栏切碎前景及浅色桌面低对比度识别难题。
+- **圆角卡片 & 杂乱桌面专项优化**：结合最小外接旋转矩形（Rotating Calipers）、梯度引导霍夫 4 直线相交检测、外侧桌面纯净度评分与亚像素直线拟合角点求交，精准锁定小面积圆角卡片（身份证、银行卡、名片）与倾斜纸张四角。
+- **透视纵横比自动恢复**：采用张正友（Zhang）透视矩形比例恢复公式 + 8 自由度单应透视矫正，消除斜拍压扁变形；裁切页支持 **2.4× 局部放大镜**、四角/四边中点微调及一键「卡片识别」。
+- **6 种积分图文档滤镜**：原图、智能增强、去阴影增白（保留红色公章原色）、Sauvola 自适应黑白、灰度清晰、省墨打印。
 
-### 4. 证件 A4 1:1 拼版与多格式导出
-- **身份证/证件正反面 A4 1:1 拼版**：按 ISO 7810 ID-1 真实物理比例（85.6×54mm）居中排版至 200 DPI 标准 A4，可选裁剪参考线，一键叠加防盗水印。
-- **多格式导出**：多页 PDF（A4 / Letter / 原图尺寸、页边距、可选页码）、**微信分享长图拼接**、高清 JPG、无损 PNG。
+### 3. 中英双语 & 专业自定义水印工作台 | Bilingual UI & Custom Watermark Studio
+- **中英双语界面**：默认跟随系统语言自动切换，首页右上角提供一键 `中 / EN` 快捷切换，设置页支持「跟随系统 / 中文 / EN」。
+- **中文全支持自定义水印**：支持任意中英文、自动附加日期、4 种模式（全屏斜排平铺、居中印章、角落标记、白边防伪声明）、透明度/字号/角度/间距/配色、**防 AI 去水印微扰动**与个人模板保存，Canvas 高 DPI 所见即所得落图并嵌入 PDF。
 
-## 构建与测试
+### 4. 证件 A4 1:1 拼版与多格式导出 | ID Card 1:1 A4 Combo & Multi-Format Export
+- 身份证/证件正反面按 ISO 7810 ID-1（85.6×54mm）1:1 物理比例居中排版至 200 DPI 标准 A4。
+- 支持多页 PDF（A4 / Letter / 原图尺寸、页边距、可选页码）、竖向拼接长图、高清 JPG、无损 PNG。
+
+---
+
+## 构建与测试 | Build & Test
 
 ```bash
-# 安装依赖
+# Install dependencies
 flutter pub get
 
-# 运行全部 CV 算法、水印、导出与端到端 UI 测试
+# Run all CV, card-detection, watermark, export, and widget tests
 flutter test
 
-# 构建 Android Release APK（零网络权限）
+# Build Android Release APKs (zero INTERNET permission)
+flutter build apk --release --split-per-abi
 flutter build apk --release
 
-# 构建 iOS（需 macOS + Xcode）
+# Build iOS (requires macOS + Xcode)
 flutter build ipa --release
 
-# 构建 Web / PWA
+# Build Web / PWA
 flutter build web --release
 ```
 
-## 目录结构
+## 开源调研 | Research
+详见 / See [`docs/github_scanner_research.md`](docs/github_scanner_research.md).
 
-- `lib/engine/`：单应透视矫正 (`homography.dart`)、自动边缘检测 (`edge_detector.dart`)、文档滤镜 (`document_filters.dart`)、多线程管道 (`image_pipeline.dart`)、中文水印渲染器 (`watermark_painter.dart`)、证件 A4 拼版 (`id_card_composer.dart`)、PDF/长图导出 (`export_engine.dart`)。
-- `lib/models/`：`ScanQuad`、`ScanAdjustments`、`WatermarkConfig`、`ScanDocument`。
-- `lib/screens/`：首页文档库、交互裁切页、画质增强页、自定义水印工作台、多页文档详情、证件 A4 拼版向导、导出弹窗、设置与隐私审计页。
-- `test/`：核心 CV 单元测试、水印/PDF/长图单元测试、全流程 Widget 端到端测试。
+## License
+[MIT License](LICENSE)

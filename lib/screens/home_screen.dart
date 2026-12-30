@@ -325,6 +325,38 @@ class _HomeScreenState extends State<HomeScreen> {
               ],
             ),
             actions: [
+              Padding(
+                padding: const EdgeInsets.only(right: 2),
+                child: Tooltip(
+                  message: s.langToggleTooltip,
+                  child: InkWell(
+                    key: const Key('home_lang_toggle_btn'),
+                    borderRadius: BorderRadius.circular(8),
+                    onTap: widget.controller.toggleLanguage,
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 9,
+                        vertical: 5,
+                      ),
+                      decoration: BoxDecoration(
+                        color: cs.primary.withValues(alpha: 0.10),
+                        borderRadius: BorderRadius.circular(8),
+                        border: Border.all(
+                          color: cs.primary.withValues(alpha: 0.35),
+                        ),
+                      ),
+                      child: Text(
+                        s.langToggleLabel,
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w700,
+                          color: cs.primary,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
               IconButton(
                 key: const Key('home_settings_btn'),
                 tooltip: s.settingsTitle,

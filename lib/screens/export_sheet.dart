@@ -100,7 +100,7 @@ class _ExportSheetBodyState extends State<_ExportSheetBody> {
         }
       }
 
-      final baseName = _doc.title.trim().isEmpty ? 'PureScan' : _doc.title.trim();
+      final baseName = _doc.title.trim().isEmpty ? 'LocalScan' : _doc.title.trim();
       final items = <ExportedFileItem>[];
 
       switch (_options.format) {
@@ -172,7 +172,7 @@ class _ExportSheetBodyState extends State<_ExportSheetBody> {
           content: Text(
             result.success
                 ? s.exportSuccess(items.map((e) => e.filename).join(', '))
-                : (result.errorMessage ?? 'Export failed'),
+                : (result.errorMessage ?? s.exportFailed),
           ),
         ),
       );

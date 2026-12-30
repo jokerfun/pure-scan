@@ -171,7 +171,7 @@ Uint8List _generateCrookedDocumentSync(int _) {
   img.drawCircle(doc, x: sealCx, y: sealCy, radius: 64, color: redSeal);
   img.drawCircle(doc, x: sealCx, y: sealCy, radius: 58, color: redSeal);
   img.drawString(doc, 'VERIFIED', font: img.arial14, x: sealCx - 34, y: sealCy - 18, color: redSeal);
-  img.drawString(doc, 'PURESCAN', font: img.arial14, x: sealCx - 39, y: sealCy + 4, color: redSeal);
+  img.drawString(doc, 'LOCALSCAN', font: img.arial14, x: sealCx - 43, y: sealCy + 4, color: redSeal);
 
   // 2. Project the flat document onto a 960 x 1240 dark walnut desk with perspective tilt + hand shadow.
   return _projectOntoDesk(

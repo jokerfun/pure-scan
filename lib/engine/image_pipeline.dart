@@ -21,9 +21,14 @@ class ProcessedScanResult {
 }
 
 class _DetectRequest {
-  const _DetectRequest(this.rawBytes, this.rotationQuarterTurns);
+  const _DetectRequest(
+    this.rawBytes,
+    this.rotationQuarterTurns,
+    this.preferCardRatio,
+  );
   final Uint8List rawBytes;
   final int rotationQuarterTurns;
+  final bool preferCardRatio;
 }
 
 class _ProcessRequest {
@@ -71,14 +76,15 @@ class ImagePipeline {
   static Future<Uint8List> normalizeInputImage(Uint8List rawBytes) =>
       compute(_normalizeInputSync, rawBytes);
 
-  /// Automatically detects document corners on a background Isolate (mobile) or async (web).
+  /// Automatically detects document or card corners on a background Isolate (mobile) or async (web).
   static Future<ScanQuad> detectDocumentQuad(
     Uint8List rawBytes, {
     int rotationQuarterTurns = 0,
+    bool preferCardRatio = false,
   }) =>
       compute(
         _detectQuadSync,
-        _DetectRequest(rawBytes, rotationQuarterTurns),
+        _DetectRequest(rawBytes, rotationQuarterTurns, preferCardRatio),
       );
 
   /// Executes full perspective unwarping + filter enhancement + JPEG compression.
@@ -142,7 +148,10 @@ ScanQuad _detectQuadSync(_DetectRequest req) {
   var decoded = img.decodeImage(req.rawBytes);
   if (decoded == null) return ScanQuad.defaultInset;
   decoded = _applyQuarterTurns(decoded, req.rotationQuarterTurns);
-  return DocumentEdgeDetector.detect(decoded);
+  return DocumentEdgeDetector.detect(
+    decoded,
+    preferCardRatio: req.preferCardRatio,
+  );
 }
 
 ProcessedScanResult _processScanSync(_ProcessRequest req) {

@@ -62,20 +62,34 @@ void main() {
   });
 
   testWidgets(
-      'Full PureScan flow: sample scan -> crop -> enhance -> custom CJK watermark -> clean toggle',
+      'Full Local Scan flow: bilingual toggle -> sample scan -> crop & card snap -> enhance -> custom CJK watermark -> clean toggle',
       (WidgetTester tester) async {
     tester.view.physicalSize = const Size(412, 915);
     tester.view.devicePixelRatio = 1.0;
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
 
-    final controller = AppController(storage: _InMemoryTestVault());
-    await tester.pumpWidget(PureScanApp(controller: controller));
+    final controller = AppController(
+      storage: _InMemoryTestVault(),
+      initialLanguageMode: AppLanguageMode.zh,
+    );
+    await tester.pumpWidget(LocalScanApp(controller: controller));
     await tester.pumpAndSettle();
 
-    // 1. Verify zero-ad & default zero-watermark branding on Home Screen.
-    expect(find.text('净扫 PureScan'), findsOneWidget);
+    // 1. Verify Local Scan branding & 1-tap bilingual switch on Home Screen.
+    expect(find.text('Local Scan'), findsOneWidget);
     expect(find.textContaining('无广告'), findsWidgets);
+
+    // Tap quick EN toggle -> switches immediately to English!
+    await tester.tap(find.byKey(const Key('home_lang_toggle_btn')));
+    await tester.pumpAndSettle();
+    expect(find.text('Camera Scan'), findsWidgets);
+    expect(find.text('中文'), findsOneWidget);
+
+    // Toggle back to Simplified Chinese!
+    await tester.tap(find.byKey(const Key('home_lang_toggle_btn')));
+    await tester.pumpAndSettle();
+    expect(find.text('拍照扫描'), findsWidgets);
 
     // 2. Tap Try Sample -> runs real Isolate sample generation + auto edge detection -> CropScreen.
     await tester.tap(find.byKey(const Key('quick_sample_btn')));
@@ -85,6 +99,7 @@ void main() {
           find.text('调整文档边界').evaluate().isNotEmpty &&
           find.byType(CircularProgressIndicator).evaluate().isEmpty,
     );
+    expect(find.byKey(const Key('crop_card_snap_btn')), findsOneWidget);
 
     // 3. Confirm Crop -> runs real 8-DOF perspective homography -> EnhanceScreen.
     await tester.tap(find.byKey(const Key('crop_confirm_button')));
@@ -154,15 +169,18 @@ void main() {
     expect(find.textContaining('纯净无水印'), findsOneWidget);
   });
 
-  testWidgets('ID Card 1:1 A4 Combo flow and Settings language toggle',
+  testWidgets('ID Card 1:1 A4 Combo flow and Settings 3-way bilingual toggle',
       (WidgetTester tester) async {
     tester.view.physicalSize = const Size(412, 915);
     tester.view.devicePixelRatio = 1.0;
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
 
-    final controller = AppController(storage: _InMemoryTestVault());
-    await tester.pumpWidget(PureScanApp(controller: controller));
+    final controller = AppController(
+      storage: _InMemoryTestVault(),
+      initialLanguageMode: AppLanguageMode.zh,
+    );
+    await tester.pumpWidget(LocalScanApp(controller: controller));
     await tester.pumpAndSettle();
 
     // Open ID Card 1:1 A4 Combo wizard.
@@ -170,7 +188,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('证件正反面 A4 1:1 拼版'), findsOneWidget);
 
-    // Load sample ID cards (runs auto-detect + perspective warp on both sides!).
+    // Load sample ID cards (runs upgraded card auto-detect + perspective warp on both sides!).
     await tester.tap(find.byKey(const Key('id_card_load_sample_btn')));
     await _pumpUntil(
       tester,
@@ -205,14 +223,15 @@ void main() {
     expect(controller.allDocuments.first.watermark.isActive, isFalse);
 
     // Navigate back Home and open Settings Privacy Audit.
-    await tester.pageBack();
+    await tester.tap(find.byType(BackButton));
     await tester.pumpAndSettle();
 
     await tester.tap(find.byKey(const Key('home_settings_btn')));
     await tester.pumpAndSettle();
     expect(find.text('零广告 · 零网络权限承诺'), findsOneWidget);
+    expect(find.text('Local Scan v1.0.1'), findsOneWidget);
 
-    // Toggle UI language to English.
+    // Toggle UI language to English via Settings 3-way segmented control.
     await tester.tap(find.text('EN'));
     await tester.pumpAndSettle();
     expect(find.text('Zero-Ad & Offline Guarantee'), findsOneWidget);

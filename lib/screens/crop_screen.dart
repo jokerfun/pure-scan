@@ -77,7 +77,10 @@ class _CropScreenState extends State<CropScreen> {
         imgBytes = await ImagePipeline.rotateImage(imgBytes, _rotation);
       }
       ScanQuad quad = widget.initialQuad ??
-          await ImagePipeline.detectDocumentQuad(imgBytes);
+          await ImagePipeline.detectDocumentQuad(
+            imgBytes,
+            preferCardRatio: _aspectLock == AspectRatioLock.idCard,
+          );
       if (!mounted) return;
       setState(() {
         _displayRawBytes = imgBytes;
@@ -91,7 +94,10 @@ class _CropScreenState extends State<CropScreen> {
   Future<void> _runAutoDetect() async {
     setState(() => _detecting = true);
     try {
-      final detected = await ImagePipeline.detectDocumentQuad(_displayRawBytes);
+      final detected = await ImagePipeline.detectDocumentQuad(
+        _displayRawBytes,
+        preferCardRatio: _aspectLock == AspectRatioLock.idCard,
+      );
       if (!mounted) return;
       setState(() => _quad = detected);
     } finally {
@@ -273,6 +279,20 @@ class _CropScreenState extends State<CropScreen> {
                         onTap: _detecting ? null : _runAutoDetect,
                       ),
                       _ToolButton(
+                        key: const Key('crop_card_snap_btn'),
+                        icon: Icons.credit_card_rounded,
+                        label: s.cardDetect,
+                        highlighted: _aspectLock == AspectRatioLock.idCard,
+                        onTap: _detecting
+                            ? null
+                            : () async {
+                                setState(
+                                  () => _aspectLock = AspectRatioLock.idCard,
+                                );
+                                await _runAutoDetect();
+                              },
+                      ),
+                      _ToolButton(
                         icon: Icons.crop_free_rounded,
                         label: s.fullFrame,
                         onTap: () => setState(() => _quad = ScanQuad.full),
@@ -306,30 +326,38 @@ class _CropScreenState extends State<CropScreen> {
 
 class _ToolButton extends StatelessWidget {
   const _ToolButton({
+    super.key,
     required this.icon,
     required this.label,
     required this.onTap,
+    this.highlighted = false,
   });
 
   final IconData icon;
   final String label;
   final VoidCallback? onTap;
+  final bool highlighted;
 
   @override
   Widget build(BuildContext context) {
+    final fg = highlighted ? const Color(0xFF2DD4BF) : Colors.white;
     return InkWell(
       borderRadius: BorderRadius.circular(10),
       onTap: onTap,
       child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Icon(icon, color: Colors.white, size: 22),
+            Icon(icon, color: fg, size: 22),
             const SizedBox(height: 4),
             Text(
               label,
-              style: const TextStyle(color: Colors.white70, fontSize: 12),
+              style: TextStyle(
+                color: highlighted ? fg : Colors.white70,
+                fontSize: 11.5,
+                fontWeight: highlighted ? FontWeight.w700 : FontWeight.w400,
+              ),
             ),
           ],
         ),

@@ -1,4 +1,4 @@
-name: PureScan CI & Android Build
+name: Local Scan CI & Android Build
 
 on:
   push:
@@ -40,5 +40,5 @@ jobs:
       - name: Upload APK artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: purescan-android-apks
+          name: localscan-android-apks
           path: build/app/outputs/flutter-apk/*.apk
