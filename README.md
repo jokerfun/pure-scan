@@ -51,6 +51,16 @@ flutter build ipa --release
 flutter build web --release
 ```
 
+## 官方正式签名指纹 | Official Release Signing Certificate
+
+所有从 GitHub Releases 发布的正式 Android APK（自 `v1.0.2` 起）均由固定正式证书启用 **APK Signature Scheme v1 + v2 + v3** 签发，支持所有后续版本直接覆盖升级：
+
+```text
+Package: app.purescan.pure_scan
+Owner:   CN=Local Scan, OU=Mobile, O=Local Scan Open Source, L=Global, ST=Global, C=CN
+SHA-256: 35:3F:2C:E8:FF:4D:34:F0:32:08:E7:16:F4:3A:D8:3B:DD:AB:BB:A6:37:20:4F:70:5F:8A:4C:EF:23:9B:9E:2A
+```
+
 ## 开源调研 | Research
 详见 / See [`docs/github_scanner_research.md`](docs/github_scanner_research.md).
 

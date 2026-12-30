@@ -30,29 +30,87 @@ jobs:
           flutter pub get
           flutter test
 
-      - name: Build Android Release APKs
+      - name: Decode permanent Android Release Keystore from Secrets
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ]; then
+            echo "ERROR: KEYSTORE_BASE64 secret is missing!"
+            exit 1
+          fi
+          printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/localscan-release.jks"
+          chmod 600 "$RUNNER_TEMP/localscan-release.jks"
+
+      - name: Build Android Release APKs (unified monotonic versionCode)
+        env:
+          LOCALSCAN_KEYSTORE_PATH: ${{ runner.temp }}/localscan-release.jks
+          LOCALSCAN_KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          LOCALSCAN_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          LOCALSCAN_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           flutter build apk --release --split-per-abi
           flutter build apk --release
 
-      - name: Privacy Audit — verify ZERO INTERNET permission in release APK
+      - name: Sign & Audit APKs (v1+v2+v3 full signature + ZERO INTERNET gate)
+        env:
+          LOCALSCAN_KEYSTORE_PATH: ${{ runner.temp }}/localscan-release.jks
+          LOCALSCAN_KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          LOCALSCAN_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          LOCALSCAN_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
-          AAPT2=$(find "$ANDROID_HOME/build-tools" -name aapt2 | sort -V | tail -n 1)
-          echo "Using aapt2: $AAPT2"
-          PERMS=$("$AAPT2" dump permissions build/app/outputs/flutter-apk/app-arm64-v8a-release.apk)
-          echo "$PERMS"
-          if echo "$PERMS" | grep -q "android.permission.INTERNET"; then
-            echo "ERROR: Release APK unexpectedly requests INTERNET permission!"
-            exit 1
-          fi
-
-      - name: Prepare named release artifacts & SHA256SUMS
-        run: |
+          set -euo pipefail
           TAG="${GITHUB_REF_NAME}"
+          BUILD_TOOLS_DIR=$(dirname "$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n 1)")
+          APKSIGNER="$BUILD_TOOLS_DIR/apksigner"
+          AAPT2="$BUILD_TOOLS_DIR/aapt2"
+          echo "Using build-tools: $BUILD_TOOLS_DIR"
+
           mkdir -p release_assets
-          cp build/app/outputs/flutter-apk/app-arm64-v8a-release.apk "release_assets/LocalScan-${TAG}-android-arm64-v8a.apk"
-          cp build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk "release_assets/LocalScan-${TAG}-android-armeabi-v7a.apk"
-          cp build/app/outputs/flutter-apk/app-release.apk "release_assets/LocalScan-${TAG}-android-universal.apk"
+
+          sign_and_verify() {
+            local src="$1"
+            local out="$2"
+            "$APKSIGNER" sign \
+              --ks "$LOCALSCAN_KEYSTORE_PATH" \
+              --ks-pass "pass:$LOCALSCAN_KEYSTORE_PASSWORD" \
+              --ks-key-alias "$LOCALSCAN_KEY_ALIAS" \
+              --key-pass "pass:$LOCALSCAN_KEY_PASSWORD" \
+              --min-sdk-version 21 \
+              --v1-signing-enabled true \
+              --v2-signing-enabled true \
+              --v3-signing-enabled true \
+              --out "$out" \
+              "$src"
+
+            local sig_info
+            sig_info=$("$APKSIGNER" verify --min-sdk-version 21 --verbose --print-certs "$out")
+            echo "=== Signature verified for $(basename "$out") ==="
+            echo "$sig_info" | head -n 12
+
+            if echo "$sig_info" | grep -qi "Android Debug"; then
+              echo "ERROR: APK is signed with Debug certificate!"
+              exit 1
+            fi
+            for scheme in "v1 scheme (JAR signing): true" "v2 scheme (APK Signature Scheme v2): true" "v3 scheme (APK Signature Scheme v3): true"; do
+              if ! echo "$sig_info" | grep -Fq "$scheme"; then
+                echo "ERROR: Missing required signature scheme: $scheme"
+                exit 1
+              fi
+            done
+
+            local perms
+            perms=$("$AAPT2" dump permissions "$out")
+            if echo "$perms" | grep -q "android.permission.INTERNET"; then
+              echo "ERROR: Release APK unexpectedly requests INTERNET permission!"
+              exit 1
+            fi
+            "$AAPT2" dump badging "$out" | head -n 3
+          }
+
+          sign_and_verify build/app/outputs/flutter-apk/app-arm64-v8a-release.apk "release_assets/LocalScan-${TAG}-android-arm64-v8a.apk"
+          sign_and_verify build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk "release_assets/LocalScan-${TAG}-android-armeabi-v7a.apk"
+          sign_and_verify build/app/outputs/flutter-apk/app-release.apk "release_assets/LocalScan-${TAG}-android-universal.apk"
+
           (cd release_assets && sha256sum LocalScan-*.apk > SHA256SUMS.txt)
           cat release_assets/SHA256SUMS.txt
 
@@ -65,21 +123,24 @@ jobs:
           cat > release_notes.md <<EOF
           ## Local Scan ${TAG}
 
-          无广告 · 默认 100% 无水印（支持中文自定义防盗水印） · 纯本地离线中英双语文档扫描 App。
+          无广告 · 默认 100% 无水印（支持中文自定义防盗水印） · 纯本地离线中英双语文档与卡片扫描 App。
           Ad-Free · Zero Forced Watermark (Customizable) · 100% Offline Bilingual Document & Card Scanner.
 
           ### 更新亮点 | What's New
-          - **正式更名为 `Local Scan` 并升级中英双语体验**：自动跟随系统语言，首页右上角支持一键 `中 / EN` 切换，完整覆盖中英文系统组件与设置。
-          - **大幅升级自动四角切边与透视校准引擎**：新增多通道色差边缘、四边插值桌面去背景与内部填洞、最小外接旋转矩形、梯度引导霍夫 4 直线相交检测、外侧桌面纯净度评分及亚像素直线拟合角点求交，彻底解决**圆角卡片（身份证/银行卡/名片）、低对比度浅色桌面、杂乱背景与强阴影光照**下无法自动锁定四角的问题；裁切页新增一键「卡片识别 / Card Snap」按钮。
-          - **透视纵横比自动修正**：新增张正友透视矩形比例恢复算法，改善斜拍导致的扫描件压扁失真。
+          - **正式启用永久固定 Release 签名（v1 + v2 + v3 全方案）**：彻底解决手机端安装器/文件管理器提示「无签名 / 非正式签名」问题。
+          - **支持后续版本无痛自动覆盖升级**：使用固定正式证书，且 `arm64-v8a` / `armeabi-v7a` / `universal` 统一共享严格递增的 `versionCode`，今后任意新版本（含不同架构包之间）均可直接覆盖安装、保留本地所有扫描文档与自定义水印模板。
+          - **升级提示（仅本次）**：由于更早的 `v1.0.0` / `v1.0.1` 使用了临时测试密钥，**仅本次升级到 `v1.0.2` 时需先卸载旧版一次**；从 `v1.0.2` 起之后所有版本将全部自动覆盖升级。
 
           ### 下载说明 | Downloads (Android 7.0+)
-          - **\`LocalScan-${TAG}-android-arm64-v8a.apk\`（推荐 / Recommended）**：现代 64 位 Android 手机首选，体积约 20 MB。
+          - **\`LocalScan-${TAG}-android-arm64-v8a.apk\`（推荐 / Recommended）**：现代 64 位 Android 手机首选，体积约 21 MB。
           - **\`LocalScan-${TAG}-android-armeabi-v7a.apk\`**：老款 32 位 ARM Android 手机 / Older 32-bit ARM devices.
           - **\`LocalScan-${TAG}-android-universal.apk\`**：全架构通用安装包 / Universal APK.
 
-          ### 隐私与权限审计 | Privacy Verification
-          由 GitHub Actions 从公开源码自动编译并经 \`aapt2 dump permissions\` 自动门禁校验：**零 \`INTERNET\` 权限**、零广告 SDK、零埋点与云端上传。
+          ### 官方正式签名指纹与隐私门禁 | Release Certificate & Privacy Audit
+          - **Certificate DN**：\`CN=Local Scan, OU=Mobile, O=Local Scan Open Source, L=Global, ST=Global, C=CN\`
+          - **SHA-256**：\`35:3F:2C:E8:FF:4D:34:F0:32:08:E7:16:F4:3A:D8:3B:DD:AB:BB:A6:37:20:4F:70:5F:8A:4C:EF:23:9B:9E:2A\`
+          - **签名方案**：APK Signature Scheme **v1 + v2 + v3**（GitHub Actions `apksigner` 自动门禁校验）
+          - **零网络权限**：经 \`aapt2 dump permissions\` 校验，**零 \`INTERNET\` 权限**、零广告 SDK、零埋点上传。
           EOF
           sed -i 's/^          //' release_notes.md
           gh release create "$TAG" \
