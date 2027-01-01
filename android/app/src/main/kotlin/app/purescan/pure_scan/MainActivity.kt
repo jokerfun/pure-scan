@@ -75,45 +75,52 @@ class MainActivity : FlutterActivity() {
                                 val inputImage = InputImage.fromBitmap(bitmap, 0)
                                 getRecognizer().process(inputImage)
                                     .addOnSuccessListener { visionText ->
-                                        val blocksList = ArrayList<Map<String, Any?>>()
-                                        for (block in visionText.textBlocks) {
-                                            val bRect = block.boundingBox
-                                            val linesList = ArrayList<Map<String, Any?>>()
-                                            for (line in block.lines) {
-                                                val lRect = line.boundingBox
-                                                linesList.add(
+                                        try {
+                                            val blocksList = ArrayList<Map<String, Any?>>()
+                                            for (block in visionText.textBlocks) {
+                                                val bRect = block.boundingBox
+                                                val linesList = ArrayList<Map<String, Any?>>()
+                                                for (line in block.lines) {
+                                                    val lRect = line.boundingBox
+                                                    val conf = line.confidence?.toDouble()
+                                                        ?.takeIf { it.isFinite() } ?: 0.92
+                                                    linesList.add(
+                                                        mapOf(
+                                                            "text" to line.text,
+                                                            "left" to ((lRect?.left ?: 0) / imgW).coerceIn(0.0, 1.0),
+                                                            "top" to ((lRect?.top ?: 0) / imgH).coerceIn(0.0, 1.0),
+                                                            "right" to ((lRect?.right ?: 0) / imgW).coerceIn(0.0, 1.0),
+                                                            "bottom" to ((lRect?.bottom ?: 0) / imgH).coerceIn(0.0, 1.0),
+                                                            "confidence" to conf,
+                                                        )
+                                                    )
+                                                }
+                                                blocksList.add(
                                                     mapOf(
-                                                        "text" to line.text,
-                                                        "left" to ((lRect?.left ?: 0) / imgW).coerceIn(0.0, 1.0),
-                                                        "top" to ((lRect?.top ?: 0) / imgH).coerceIn(0.0, 1.0),
-                                                        "right" to ((lRect?.right ?: 0) / imgW).coerceIn(0.0, 1.0),
-                                                        "bottom" to ((lRect?.bottom ?: 0) / imgH).coerceIn(0.0, 1.0),
-                                                        "confidence" to (line.confidence?.toDouble() ?: 0.92),
+                                                        "text" to block.text,
+                                                        "left" to ((bRect?.left ?: 0) / imgW).coerceIn(0.0, 1.0),
+                                                        "top" to ((bRect?.top ?: 0) / imgH).coerceIn(0.0, 1.0),
+                                                        "right" to ((bRect?.right ?: 0) / imgW).coerceIn(0.0, 1.0),
+                                                        "bottom" to ((bRect?.bottom ?: 0) / imgH).coerceIn(0.0, 1.0),
+                                                        "lines" to linesList,
                                                     )
                                                 )
                                             }
-                                            blocksList.add(
-                                                mapOf(
-                                                    "text" to block.text,
-                                                    "left" to ((bRect?.left ?: 0) / imgW).coerceIn(0.0, 1.0),
-                                                    "top" to ((bRect?.top ?: 0) / imgH).coerceIn(0.0, 1.0),
-                                                    "right" to ((bRect?.right ?: 0) / imgW).coerceIn(0.0, 1.0),
-                                                    "bottom" to ((bRect?.bottom ?: 0) / imgH).coerceIn(0.0, 1.0),
-                                                    "lines" to linesList,
-                                                )
+                                            val payload = mapOf(
+                                                "imageWidth" to bitmap.width,
+                                                "imageHeight" to bitmap.height,
+                                                "fullText" to visionText.text,
+                                                "blocks" to blocksList,
                                             )
+                                            if (!bitmap.isRecycled) bitmap.recycle()
+                                            result.success(payload)
+                                        } catch (e: Throwable) {
+                                            if (!bitmap.isRecycled) bitmap.recycle()
+                                            result.error("OCR_PARSE_FAILED", e.localizedMessage ?: e.toString(), null)
                                         }
-                                        val payload = mapOf(
-                                            "imageWidth" to bitmap.width,
-                                            "imageHeight" to bitmap.height,
-                                            "fullText" to visionText.text,
-                                            "blocks" to blocksList,
-                                        )
-                                        bitmap.recycle()
-                                        result.success(payload)
                                     }
                                     .addOnFailureListener { e ->
-                                        bitmap.recycle()
+                                        if (!bitmap.isRecycled) bitmap.recycle()
                                         result.error("OCR_FAILED", e.localizedMessage ?: "OCR failed", null)
                                     }
                             } catch (e: Throwable) {

@@ -69,6 +69,7 @@ jobs:
           BUILD_TOOLS_DIR=$(dirname "$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n 1)")
           APKSIGNER="$BUILD_TOOLS_DIR/apksigner"
           AAPT2="$BUILD_TOOLS_DIR/aapt2"
+          DEXDUMP="$BUILD_TOOLS_DIR/dexdump"
           echo "Using build-tools: $BUILD_TOOLS_DIR (TAG=$TAG)"
 
           mkdir -p release_assets
@@ -87,6 +88,7 @@ jobs:
               --v3-signing-enabled true \
               --out "$out" \
               "$src"
+            rm -f "${out}.idsig"
 
             local sig_info
             sig_info=$("$APKSIGNER" verify --min-sdk-version 21 --verbose --print-certs "$out")
@@ -111,6 +113,33 @@ jobs:
               echo "$perms"
               exit 1
             fi
+
+            # R8 Full Mode integrity gate: ensure reflective ML Kit registrars & creators keep <init>()V.
+            python3 - "$DEXDUMP" "$out" <<'PY'
+          import re, subprocess, sys
+          dex = subprocess.check_output([sys.argv[1], '-f', sys.argv[2]]).decode('utf-8', errors='replace')
+          required = [
+              'Lcom/google/mlkit/common/internal/MlKitInitProvider;',
+              'Lcom/google/mlkit/common/internal/CommonComponentRegistrar;',
+              'Lcom/google/mlkit/vision/common/internal/VisionCommonRegistrar;',
+              'Lcom/google/mlkit/vision/text/internal/TextRegistrar;',
+              'Lcom/google/mlkit/vision/text/bundled/common/BundledTextRecognizerCreator;',
+              'Lcom/google/android/gms/dynamite/descriptors/com/google/mlkit/dynamite/text/chinese/ModuleDescriptor;',
+          ]
+          blocks = dex.split('Class #')[1:]
+          by_desc = {}
+          for b in blocks:
+              m = re.search(r"Class descriptor\s+:\s+'([^']+)'", b)
+              if m:
+                  by_desc[m.group(1)] = b
+          for desc in required:
+              b = by_desc.get(desc)
+              if not b or not re.search(r"name\s+:\s+'<init>'\s+type\s+:\s+'\(\)V'", b):
+                  sys.stderr.write(f"ERROR: Missing no-arg constructor <init>()V in {desc} (R8 Full Mode stripping bug)!\n")
+                  sys.exit(1)
+          print("PASS: All ML Kit reflective registrars & creators retain <init>()V in DEX.")
+          PY
+
             local badging
             badging=$("$AAPT2" dump badging "$out")
             printf '%s\n' "$badging" | sed -n '1,3p'
@@ -127,7 +156,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: LocalScan-${{ env.RELEASE_TAG }}-apks
-          path: release_assets/*
+          path: |
+            release_assets/*.apk
+            release_assets/SHA256SUMS.txt
           retention-days: 14
 
       - name: Publish GitHub Release (Public on v* tag, Private Draft on workflow_dispatch)
@@ -180,10 +211,12 @@ jobs:
               --target "${GITHUB_SHA}" \
               --title "${TAG} — Local Scan (真机验收草稿)" \
               --notes-file release_notes.md \
-              release_assets/*
+              release_assets/*.apk \
+              release_assets/SHA256SUMS.txt
           else
             gh release create "$TAG" \
               --title "${TAG} — Local Scan" \
               --notes-file release_notes.md \
-              release_assets/*
+              release_assets/*.apk \
+              release_assets/SHA256SUMS.txt
           fi
