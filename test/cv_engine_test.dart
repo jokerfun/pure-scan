@@ -782,6 +782,115 @@ void main() {
         scenario: 'Open Illustrated Book Spread with Same-Color Text Margin',
       );
     });
+
+    test('14. Book front cover: bright red top banner & title divider over dark illustration', () {
+      final cover = img.Image(width: 540, height: 760);
+      // Dark brown/charcoal illustration body
+      img.fill(cover, color: img.ColorRgb8(48, 38, 34));
+      // Bright red top header banner + white separator line (used to trap detector on top 25%!)
+      img.fillRect(cover, x1: 0, y1: 0, x2: 539, y2: 112, color: img.ColorRgb8(182, 46, 38));
+      img.fillRect(cover, x1: 0, y1: 112, x2: 539, y2: 120, color: img.ColorRgb8(236, 232, 224));
+      // Bold gray block title bar ("MINECRAFT") at y=140..210
+      img.fillRect(cover, x1: 36, y1: 144, x2: 504, y2: 204, color: img.ColorRgb8(122, 118, 112));
+      // Illustration details + bottom green title bar
+      img.fillRect(cover, x1: 160, y1: 310, x2: 430, y2: 560, color: img.ColorRgb8(148, 62, 44));
+      img.fillRect(cover, x1: 0, y1: 685, x2: 539, y2: 759, color: img.ColorRgb8(30, 82, 46));
+
+      const gt = ScanQuad(
+        topLeft: Point2D(0.09, 0.08),
+        topRight: Point2D(0.86, 0.05),
+        bottomRight: Point2D(0.91, 0.96),
+        bottomLeft: Point2D(0.11, 0.95),
+      );
+      final scene = _renderSyntheticScene(
+        card: cover,
+        w: 660,
+        h: 880,
+        targetQuad: gt,
+        deskColor: (r: 176, g: 168, b: 132),
+        wovenClothTexture: true,
+        contactShadowStrength: 16.0,
+      );
+
+      final detected = DocumentEdgeDetector.detect(scene);
+      _expectQuadClose(
+        detected,
+        gt,
+        maxCornerError: 0.045,
+        scenario: 'Book Front Cover with Bright Top Title Banner',
+      );
+    });
+
+    test('15. Book back cover split by desk-colored middle banner remains stable across jitters', () {
+      // Mirrors real-world back cover: dark green cover with a wide cream/beige horizontal
+      // banner right across the middle matching the beige desk color!
+      final cover = img.Image(width: 520, height: 740);
+      img.fill(cover, color: img.ColorRgb8(46, 94, 48));
+      // Red top header
+      img.fillRect(cover, x1: 0, y1: 0, x2: 519, y2: 88, color: img.ColorRgb8(178, 44, 34));
+      img.fillRect(cover, x1: 0, y1: 88, x2: 519, y2: 95, color: img.ColorRgb8(232, 228, 218));
+      // Center artwork box
+      img.fillRect(cover, x1: 120, y1: 125, x2: 400, y2: 270, color: img.ColorRgb8(78, 52, 40));
+      // Desk-colored beige horizontal banner slicing across the middle (y=340..405)!
+      img.fillRect(cover, x1: 18, y1: 340, x2: 502, y2: 405, color: img.ColorRgb8(184, 174, 134));
+      for (final y in [358, 382]) {
+        img.fillRect(cover, x1: 60, y1: y, x2: 460, y2: y + 8, color: img.ColorRgb8(36, 36, 32));
+      }
+      // Level 1/2/3 horizontal colored stripes in lower half + ISBN barcode box
+      img.fillRect(cover, x1: 28, y1: 422, x2: 488, y2: 472, color: img.ColorRgb8(72, 92, 108));
+      img.fillRect(cover, x1: 28, y1: 484, x2: 488, y2: 534, color: img.ColorRgb8(186, 66, 42));
+      img.fillRect(cover, x1: 28, y1: 546, x2: 488, y2: 596, color: img.ColorRgb8(58, 108, 52));
+      img.fillRect(cover, x1: 230, y1: 625, x2: 455, y2: 705, color: img.ColorRgb8(212, 206, 186));
+
+      const gt = ScanQuad(
+        topLeft: Point2D(0.14, 0.12),
+        topRight: Point2D(0.84, 0.13),
+        bottomRight: Point2D(0.86, 0.92),
+        bottomLeft: Point2D(0.12, 0.93),
+      );
+      final baseScene = _renderSyntheticScene(
+        card: cover,
+        w: 660,
+        h: 880,
+        targetQuad: gt,
+        deskColor: (r: 178, g: 168, b: 128),
+        wovenClothTexture: true,
+        contactShadowStrength: 15.0,
+      );
+
+      // Verify full-book lock remains rock-solid across 5 slight framing & exposure jitters!
+      for (final (cl, ct, cr, cb, gain) in [
+        (0.0, 0.0, 0.0, 0.0, 1.0),
+        (0.02, 0.0, 0.0, 0.02, 1.0),
+        (0.0, 0.02, 0.02, 0.0, 1.0),
+        (0.0, 0.0, 0.0, 0.0, 0.85),
+        (0.0, 0.0, 0.0, 0.0, 1.15),
+      ]) {
+        final x0 = (baseScene.width * cl).round();
+        final y0 = (baseScene.height * ct).round();
+        final cw = (baseScene.width * (1.0 - cl - cr)).round();
+        final ch = (baseScene.height * (1.0 - ct - cb)).round();
+        var sub = img.copyCrop(baseScene, x: x0, y: y0, width: cw, height: ch);
+        if (gain != 1.0) {
+          sub = img.adjustColor(sub, brightness: gain);
+        }
+        final scaleX = baseScene.width / cw;
+        final scaleY = baseScene.height / ch;
+        final expected = ScanQuad(
+          topLeft: Point2D((gt.topLeft.x - cl) * scaleX, (gt.topLeft.y - ct) * scaleY),
+          topRight: Point2D((gt.topRight.x - cl) * scaleX, (gt.topRight.y - ct) * scaleY),
+          bottomRight: Point2D((gt.bottomRight.x - cl) * scaleX, (gt.bottomRight.y - ct) * scaleY),
+          bottomLeft: Point2D((gt.bottomLeft.x - cl) * scaleX, (gt.bottomLeft.y - ct) * scaleY),
+        );
+        final detected = DocumentEdgeDetector.detect(sub);
+        _expectQuadClose(
+          detected,
+          expected,
+          maxCornerError: 0.048,
+          scenario: 'Desk-Colored Banner Back Cover (crop=$cl,$ct,$cr,$cb gain=$gain)',
+        );
+      }
+    });
   });
 
   group('DocumentFilters', () {

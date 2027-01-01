@@ -49,32 +49,63 @@ class DocumentEdgeDetector {
         : src;
 
     final feat = _extractFeatures(small);
-    final candidates = <ScanQuad>[];
+    final rawCandidates = <({int family, ScanQuad quad})>[];
 
-    // Generator A: Joint Color + Texture-Smoothness deviation segmentation + hole-fill.
-    candidates.addAll(_generateFromDeskDeviation(feat));
+    // Generator A (family 0): Joint Color + Texture-Smoothness deviation segmentation + banner bridging.
+    for (final q in _generateFromDeskDeviation(feat)) {
+      rawCandidates.add((family: 0, quad: q));
+    }
 
-    // Generator B: Raw & locally-normalized luminance segmentation + hole-fill.
-    candidates.addAll(_generateFromLuminance(feat));
+    // Generator B (family 1): Raw & locally-normalized luminance segmentation + hole-fill.
+    for (final q in _generateFromLuminance(feat)) {
+      rawCandidates.add((family: 1, quad: q));
+    }
 
-    // Generator C: Closed Canny edge-loop regions (fine & coarse low-contrast).
-    candidates.addAll(_generateFromCannyRegions(feat));
+    // Generator C (family 2): Closed Canny edge-loop regions (fine & coarse low-contrast).
+    for (final q in _generateFromCannyRegions(feat)) {
+      rawCandidates.add((family: 2, quad: q));
+    }
 
-    // Generator D: Saturated-weight dual-scale Hough 4-line rectangles.
-    candidates.addAll(_generateFromHoughLines(feat));
+    // Generator D (family 3): Saturated-weight dual-scale Hough 4-line rectangles.
+    for (final q in _generateFromHoughLines(feat)) {
+      rawCandidates.add((family: 3, quad: q));
+    }
 
-    final scored = <_ScoredQuad>[];
-    for (final rawQuad in candidates) {
-      final q = _normalizeAndValidate(rawQuad);
+    final validCandidates = <({int family, ScanQuad quad, double baseScore})>[];
+    for (final item in rawCandidates) {
+      final q = _normalizeAndValidate(item.quad);
       if (q == null) continue;
       final score = _scoreQuad(q, feat, preferCardRatio: preferCardRatio);
       if (score > 0.0) {
-        scored.add(_ScoredQuad(q, score));
+        validCandidates.add((family: item.family, quad: q, baseScore: score));
       }
     }
 
-    if (scored.isEmpty) {
+    if (validCandidates.isEmpty) {
       return ScanQuad.defaultInset;
+    }
+
+    // Multi-generator consensus bonus: when 2+ independent pipelines (segmentation,
+    // luminance, Canny loops, Hough lines) agree on the same physical perimeter,
+    // boost confidence to eliminate frame-to-frame edge jitter.
+    final scored = <_ScoredQuad>[];
+    for (final c in validCandidates) {
+      var familyMask = 1 << c.family;
+      for (final other in validCandidates) {
+        if (other.family == c.family) continue;
+        if (other.baseScore < c.baseScore * 0.55) continue;
+        if (_quadDistance(c.quad, other.quad) < 0.048) {
+          familyMask |= (1 << other.family);
+        }
+      }
+      var agreeingFamilies = 0;
+      for (var b = 0; b < 4; b++) {
+        if ((familyMask & (1 << b)) != 0) agreeingFamilies++;
+      }
+      final consensusBonus = agreeingFamilies >= 3
+          ? 1.12
+          : (agreeingFamilies == 2 ? 1.06 : 1.0);
+      scored.add(_ScoredQuad(c.quad, c.baseScore * consensusBonus));
     }
 
     scored.sort((a, b) => b.score.compareTo(a.score));
@@ -89,9 +120,9 @@ class DocumentEdgeDetector {
       if (finalists.length >= 6) break;
     }
 
-    // Outward expansion pass: if a finalist clipped inside a magnetic stripe or
-    // text column on a similar-color desk, expand each clipped side outward to
-    // the true coherent card/paper perimeter.
+    // Outward expansion pass: if a finalist clipped inside a magnetic stripe,
+    // horizontal banner divider, or text column, expand each clipped side outward
+    // across internal stripes to the true coherent card/document perimeter.
     final expandedPool = <_ScoredQuad>[...finalists];
     for (final f in finalists) {
       final expanded = _expandClippedSidesOutward(f.quad, feat);
@@ -105,12 +136,12 @@ class DocumentEdgeDetector {
     }
     expandedPool.sort((a, b) => b.score.compareTo(a.score));
 
-    // Deduplicate top 4 after expansion and apply sub-pixel line-fit corner snapping.
+    // Deduplicate top 5 after expansion and apply sub-pixel line-fit corner snapping.
     final toRefine = <_ScoredQuad>[];
     for (final c in expandedPool) {
       if (toRefine.any((r) => _quadDistance(r.quad, c.quad) < 0.025)) continue;
       toRefine.add(c);
-      if (toRefine.length >= 4) break;
+      if (toRefine.length >= 5) break;
     }
 
     final refinedPool = <_ScoredQuad>[];
@@ -131,15 +162,17 @@ class DocumentEdgeDetector {
     _ScoredQuad best = refinedPool.first;
 
     // Outer-Boundary Preference: if a high-scoring valid candidate strictly encloses
-    // a smaller inner high-contrast box (e.g. dark header, magnetic stripe, or printed
-    // table inside a same-color white card/paper), prefer the true physical outer perimeter!
+    // a smaller inner high-contrast box (e.g. colored title banner, half-cover split by
+    // a desk-colored stripe, magnetic stripe, or printed table), prefer the true physical
+    // outer perimeter!
     final bestArea = best.quad.normalizedArea;
     for (final cand in [...refinedPool.skip(1), ...expandedPool, ...scored.take(40)]) {
       if (cand.score < best.score * 0.72) continue;
       final candArea = cand.quad.normalizedArea;
-      if (candArea > 0.84) continue;
+      if (candArea > 0.88) continue;
       final ratio = candArea / math.max(1e-4, bestArea);
-      if (ratio < 1.08 || ratio > 2.35) continue;
+      if (ratio < 1.08 || ratio > 5.5) continue;
+      if (_countBorderEdges(cand.quad) > _countBorderEdges(best.quad)) continue;
       if (_quadEncloses(cand.quad, best.quad)) {
         final refinedOuter = _refineQuadByLineFitting(cand.quad, feat);
         if (refinedOuter != null) {
@@ -157,6 +190,20 @@ class DocumentEdgeDetector {
     }
 
     return best.quad.clamp();
+  }
+
+  static int _countBorderEdges(ScanQuad quad) {
+    var count = 0;
+    for (var i = 0; i < 4; i++) {
+      final a = quad.corners[i];
+      final b = quad.corners[(i + 1) % 4];
+      final nearBorder = (a.x < 0.018 && b.x < 0.018) ||
+          (a.x > 0.982 && b.x > 0.982) ||
+          (a.y < 0.018 && b.y < 0.018) ||
+          (a.y > 0.982 && b.y > 0.982);
+      if (nearBorder) count++;
+    }
+    return count;
   }
 
   /// Returns true when all 4 corners of [inner] lie inside (or within a tiny
@@ -351,17 +398,43 @@ class DocumentEdgeDetector {
       coarseHigh,
     );
 
-    // 4-border interpolated color distance map.
-    final bgColorDist = _computeBorderBackgroundDistance(rCoarse, gCoarse, bCoarse, w, h);
+    // 4-border interpolated color distance map:
+    // - bgColorDist (coarse): smooth noise-free foreground segmentation
+    // - bgColorDistFine (3x3 blur): bleed-free edge exterior/interior scoring!
+    final bgColorDist =
+        _computeBorderBackgroundDistance(rCoarse, gCoarse, bCoarse, w, h);
+    final bgColorDistFine =
+        _computeBorderBackgroundDistance(rBlur, gBlur, bBlur, w, h);
+    final colorOtsu = _computeOtsuThreshold(bgColorDist);
+    // Use central 60% median color distance so a dark magnetic stripe on an otherwise
+    // same-color beige card cannot fool Otsu into disabling micro-texture smoothness!
+    final centerColorSamples = <double>[];
+    final cy0 = (h * 0.20).round();
+    final cy1 = (h * 0.80).round();
+    final cx0 = (w * 0.20).round();
+    final cx1 = (w * 0.80).round();
+    for (var y = cy0; y < cy1; y += 2) {
+      final row = y * w;
+      for (var x = cx0; x < cx1; x += 2) {
+        centerColorSamples.add(bgColorDistFine[row + x]);
+      }
+    }
+    centerColorSamples.sort();
+    final centerColorMedian = centerColorSamples.isEmpty
+        ? 0.0
+        : centerColorSamples[centerColorSamples.length ~/ 2];
+    final isColorSeparated = colorOtsu >= 25.0 && centerColorMedian >= 26.0;
 
     // Joint Color + Texture-Smoothness foreground deviation map!
-    // On textured desks (fabric, wood), smooth plastic/paper margins pop out cleanly
-    // even when their RGB color is almost identical to the desk!
+    // On textured desks with LOW color contrast (e.g., beige card on woven cloth),
+    // smooth plastic/paper margins pop out via micro-texture smoothness.
+    // On HIGH color-contrast scenes (colored books/documents), rely on bleed-free
+    // color distance for scoring so out-of-focus smooth desk patches never trigger false outFg!
     final deskDev = Float32List(n);
     final borderHasTexture = borderTex.median >= 2.2;
     for (var i = 0; i < n; i++) {
       var d = bgColorDist[i];
-      if (borderHasTexture) {
+      if (borderHasTexture && !isColorSeparated) {
         final deficit = borderTex.median - texMap[i];
         // Only treat pixels noticeably smoother than the border desk as smooth-card evidence.
         if (deficit > math.max(0.9, borderTex.mad * 1.15)) {
@@ -375,6 +448,15 @@ class DocumentEdgeDetector {
 
     final deskOtsu = _computeOtsuThreshold(deskDev);
     final borderDeskNoise = _computeBorderPercentile(deskDev, w, h, 0.80);
+
+    final scoreDev = isColorSeparated ? bgColorDistFine : deskDev;
+    final scoreOtsu = isColorSeparated ? colorOtsu : deskOtsu;
+    final borderScoreNoise = isColorSeparated
+        ? _computeBorderPercentile(bgColorDistFine, w, h, 0.82)
+        : borderDeskNoise;
+    final scoreFgThresh = math
+        .max(6.5, math.min(scoreOtsu * 0.55, borderScoreNoise * 2.15))
+        .clamp(6.5, 36.0);
 
     // Illumination-normalized luminance for shadow-heavy paper sheets.
     final normGray = _computeLocallyNormalizedGray(grayBlur, w, h);
@@ -401,6 +483,10 @@ class DocumentEdgeDetector {
       cannyCoarse: cannyCoarse,
       deskDev: deskDev,
       bgColorDist: bgColorDist,
+      scoreDev: scoreDev,
+      scoreOtsu: scoreOtsu,
+      scoreFgThresh: scoreFgThresh,
+      isColorSeparated: isColorSeparated,
       deskOtsu: deskOtsu,
       borderDeskNoise: borderDeskNoise,
       edgeThresh: math.max(6.5, math.min(22.0, (p75 + cp75) * 0.52)),
@@ -542,10 +628,12 @@ class DocumentEdgeDetector {
       return (r: rs[mid], g: gs[mid], b: bs[mid]);
     }
 
-    final tl = medianBox(0, 0, marginX * 3, marginY * 3);
-    final tr = medianBox(w - marginX * 3, 0, w, marginY * 3);
-    final bl = medianBox(0, h - marginY * 3, marginX * 3, h);
-    final br = medianBox(w - marginX * 3, h - marginY * 3, w, h);
+    final cornerW = math.max(6, (w * 0.065).round());
+    final cornerH = math.max(6, (h * 0.065).round());
+    final tl = medianBox(0, 0, cornerW, cornerH);
+    final tr = medianBox(w - cornerW, 0, w, cornerH);
+    final bl = medianBox(0, h - cornerH, cornerW, h);
+    final br = medianBox(w - cornerW, h - cornerH, w, h);
 
     final allBorderR = <double>[];
     final allBorderG = <double>[];
@@ -688,6 +776,20 @@ class DocumentEdgeDetector {
         h,
       );
       quads.addAll(_extractQuadsFromComponents(solid, w, h, maxComponents: 5));
+
+      // Banner-bridging pass: bridges desk-colored horizontal/vertical banners inside
+      // book covers or forms (up to ~18px wide) so the full document stays one component!
+      if (thresh >= 18.0) {
+        var bridged = mask;
+        for (var k = 0; k < 4; k++) {
+          bridged = _dilate3x3(bridged, w, h);
+        }
+        bridged = _fillHolesFromBorder(bridged, w, h);
+        for (var k = 0; k < 4; k++) {
+          bridged = _erode3x3(bridged, w, h);
+        }
+        quads.addAll(_extractQuadsFromComponents(bridged, w, h, maxComponents: 3));
+      }
     }
     return quads;
   }
@@ -1202,9 +1304,8 @@ class DocumentEdgeDetector {
     final sideOutFg = Float64List(4);
     final sideInFg = Float64List(4);
     final sideShadowCov = Float64List(4);
-    final fgThresh = math
-        .max(6.5, math.min(feat.deskOtsu * 0.55, feat.borderDeskNoise * 2.15))
-        .clamp(6.5, 36.0);
+    final scoreField = feat.scoreDev;
+    final fgThresh = feat.scoreFgThresh;
     final valleyThresh = math.max(3.2, feat.borderTexMedian * 2.2);
 
     final qCx = cornersPx.fold<double>(0, (s, p) => s + p.x) * 0.25;
@@ -1268,30 +1369,35 @@ class DocumentEdgeDetector {
         final shadowStr = isShadowHit ? math.min(bestValley / 8.0, 0.90) : 0.0;
         strengthSum += math.max(normStr, math.max(coarseStr, shadowStr));
 
-        // Sample BOTH near (-2.5px / +3.0px) and mid (-5.5px / +6.5px) across the edge!
-        // Checking near-outside (+3.0px) prevents an internal text line or magnetic stripe
-        // from vaulting over a narrow 3px smooth outer card margin onto the desk!
+        // Sample BOTH near (-2.5px / +3.5px) and mid (-5.5px / +7.5px) across the edge
+        // using bleed-free scoreDev so thick-book cast shadows and coarse blur bleed never
+        // falsely penalize real outer book boundaries!
         final nearInX = (px - nx * 2.5).round().clamp(0, w - 1);
         final nearInY = (py - ny * 2.5).round().clamp(0, h - 1);
         final midInX = (px - nx * 5.5).round().clamp(0, w - 1);
         final midInY = (py - ny * 5.5).round().clamp(0, h - 1);
-        final nearOutX = (px + nx * 3.0).round().clamp(0, w - 1);
-        final nearOutY = (py + ny * 3.0).round().clamp(0, h - 1);
-        final midOutX = (px + nx * 6.5).round().clamp(0, w - 1);
-        final midOutY = (py + ny * 6.5).round().clamp(0, h - 1);
+        final nearOutOff = feat.isColorSeparated ? 3.5 : 3.0;
+        final midOutOff = feat.isColorSeparated ? 7.5 : 6.5;
+        final nearOutX = (px + nx * nearOutOff).round().clamp(0, w - 1);
+        final nearOutY = (py + ny * nearOutOff).round().clamp(0, h - 1);
+        final midOutX = (px + nx * midOutOff).round().clamp(0, w - 1);
+        final midOutY = (py + ny * midOutOff).round().clamp(0, h - 1);
 
         final nearInIdx = nearInY * w + nearInX;
         final midInIdx = midInY * w + midInX;
         final nearOutIdx = nearOutY * w + nearOutX;
         final midOutIdx = midOutY * w + midOutX;
 
-        final nearOutIsShadow = feat.shadowValley[nearOutIdx] >= 2.2;
-        if ((!nearOutIsShadow && feat.deskDev[nearOutIdx] >= fgThresh) ||
-            feat.deskDev[midOutIdx] >= fgThresh) {
+        final nearOutIsShadow = feat.shadowValley[nearOutIdx] >= 2.0 ||
+            (feat.isColorSeparated &&
+                feat.gray[nearOutIdx] < feat.gray[midOutIdx] - 9.0 &&
+                scoreField[midOutIdx] < fgThresh);
+        if ((!nearOutIsShadow && scoreField[nearOutIdx] >= fgThresh) ||
+            scoreField[midOutIdx] >= fgThresh) {
           outFgHits++;
         }
-        if (feat.deskDev[nearInIdx] >= fgThresh ||
-            feat.deskDev[midInIdx] >= fgThresh) {
+        if (scoreField[nearInIdx] >= fgThresh ||
+            scoreField[midInIdx] >= fgThresh) {
           inFgHits++;
         }
 
@@ -1302,7 +1408,7 @@ class DocumentEdgeDetector {
         var texJump = 0.0;
         if (feat.borderTexMedian >= 2.2) {
           // True outer edge transitions from smooth card inside (-2.5..-5.5px) to
-          // consistently textured desk outside (BOTH +3.0px and +6.5px!).
+          // consistently textured desk outside.
           final outTex = math.min(feat.texMap[nearOutIdx], feat.texMap[midOutIdx]);
           final inTex = math.min(feat.texMap[nearInIdx], feat.texMap[midInIdx]);
           texJump = (outTex - inTex).clamp(0.0, 10.0) /
@@ -1336,20 +1442,21 @@ class DocumentEdgeDetector {
     if (meanCov < 0.34 || secondMinCov < 0.28 || minCov < 0.14) return 0.0;
 
     // Exterior desk cleanliness: true outer card/document boundaries have clean desk
-    // (both color AND texture) outside ALL 4 edges and foreground inside ALL 4 edges!
+    // outside ALL 4 edges and genuine foreground inside ALL 4 edges!
     var exteriorCleanliness = 1.0;
-    if (feat.deskOtsu >= 14.0 || feat.borderTexMedian >= 2.2) {
+    if (feat.scoreOtsu >= 14.0 || feat.borderTexMedian >= 2.2) {
       final maxOutFg = sideOutFg.reduce(math.max);
       final meanOutFg =
           (sideOutFg[0] + sideOutFg[1] + sideOutFg[2] + sideOutFg[3]) * 0.25;
+      final minInFg = sideInFg.reduce(math.min);
       final meanInFg =
           (sideInFg[0] + sideInFg[1] + sideInFg[2] + sideInFg[3]) * 0.25;
       final minShadowCov = sideShadowCov.reduce(math.min);
       final meanShadowCov =
           (sideShadowCov[0] + sideShadowCov[1] + sideShadowCov[2] + sideShadowCov[3]) * 0.25;
       final outClean =
-          (1.0 - 0.68 * maxOutFg) * (1.0 - 0.42 * meanOutFg);
-      var inPresence = (0.42 + 0.58 * meanInFg);
+          (1.0 - 0.65 * maxOutFg) * (1.0 - 0.40 * meanOutFg);
+      var inPresence = 0.36 + 0.36 * meanInFg + 0.28 * minInFg;
       // On identical-color smooth desks (ΔRGB ≈ 0), a white card/paper with blank margins
       // shows its true perimeter via a continuous 4-sided contact shadow!
       if (feat.borderTexMedian < 2.2 &&
@@ -1360,23 +1467,24 @@ class DocumentEdgeDetector {
       exteriorCleanliness = (outClean * inPresence).clamp(0.14, 1.08);
     }
 
-    var borderEdges = 0;
-    for (var i = 0; i < 4; i++) {
-      final a = quad.corners[i];
-      final b = quad.corners[(i + 1) % 4];
-      final nearBorder = (a.x < 0.015 && b.x < 0.015) ||
-          (a.x > 0.985 && b.x > 0.985) ||
-          (a.y < 0.015 && b.y < 0.015) ||
-          (a.y > 0.985 && b.y > 0.985);
-      if (nearBorder) borderEdges++;
+    // Corridor-Continuation Anti-Banner Penalty:
+    // If a candidate cuts across an internal horizontal/vertical banner (even a wide
+    // desk-colored stripe inside a book cover!), BOTH dense foreground AND continuing
+    // flanking physical book edges appear directly past that side in the same width
+    // corridor. Cluttered desk objects (keyboards/mugs) lack continuing flanking rails!
+    var corridorPenalty = 1.0;
+    if (feat.scoreOtsu >= 16.0) {
+      corridorPenalty = _computeCorridorCutPenalty(cornersPx, qCx, qCy, feat);
     }
+
+    final borderEdges = _countBorderEdges(quad);
     if (borderEdges >= 3) return 0.0;
-    final borderPenalty = borderEdges == 2 ? 0.65 : (borderEdges == 1 ? 0.88 : 1.0);
+    final borderPenalty = borderEdges == 2 ? 0.54 : (borderEdges == 1 ? 0.78 : 1.0);
 
     final area = quad.normalizedArea;
     final areaWeight = area < 0.08
         ? (0.72 + (area - 0.035) * 6.0)
-        : (area > 0.85 ? (1.0 - (area - 0.85) * 2.5) : 1.0 + math.sqrt(area) * 0.30);
+        : (area > 0.87 ? (1.0 - (area - 0.87) * 2.5) : 1.0 + math.sqrt(area) * 0.34);
 
     final normCx = qCx / math.max(1, w - 1);
     final normCy = qCy / math.max(1, h - 1);
@@ -1393,8 +1501,8 @@ class DocumentEdgeDetector {
         ratioBonus = 1.24 - diff * 0.55;
       }
     } else if (normAspect > 2.25) {
-      // Gently discourage overly skinny clipped strips (e.g., partial card missing a margin).
-      ratioBonus = (1.0 - (normAspect - 2.25) * 0.16).clamp(0.76, 1.0);
+      // Gently discourage overly skinny clipped strips (e.g., partial card or top title strip).
+      ratioBonus = (1.0 - (normAspect - 2.25) * 0.18).clamp(0.72, 1.0);
     }
 
     final coverageScore = 0.52 * meanCov + 0.30 * minCov + 0.18 * secondMinCov;
@@ -1402,6 +1510,7 @@ class DocumentEdgeDetector {
 
     return edgeScore *
         exteriorCleanliness *
+        corridorPenalty *
         angleQuality *
         areaWeight *
         centerBonus *
@@ -1409,16 +1518,141 @@ class DocumentEdgeDetector {
         ratioBonus;
   }
 
+  /// Measures whether any side of [cornersPx] slices through the interior of a larger
+  /// physical document/book cover (indicated by dense foreground continuing past the side
+  /// ALONG WITH continuing straight flanking edges along both adjacent side rails).
+  static double _computeCorridorCutPenalty(
+    List<Point2D> cornersPx,
+    double qCx,
+    double qCy,
+    _ImageFeatures feat,
+  ) {
+    final w = feat.w;
+    final h = feat.h;
+    final scoreField = feat.scoreDev;
+    final fgThresh = feat.scoreFgThresh;
+    final maxDim = math.max(w, h).toDouble();
+    final minDepth = (maxDim * 0.12).round().clamp(10, 48);
+    final maxDepth = (maxDim * 0.48).round().clamp(24, 160);
+
+    var penalty = 1.0;
+
+    for (var i = 0; i < 4; i++) {
+      final a = cornersPx[i];
+      final b = cornersPx[(i + 1) % 4];
+      final dx = b.x - a.x;
+      final dy = b.y - a.y;
+      final len = math.sqrt(dx * dx + dy * dy);
+      if (len < 20.0) continue;
+
+      var nx = dy / len;
+      var ny = -dx / len;
+      if (((a.x + b.x) * 0.5 - qCx) * nx + ((a.y + b.y) * 0.5 - qCy) * ny < 0) {
+        nx = -nx;
+        ny = -ny;
+      }
+
+      // Compute outward continuation directions of the two flanking sides (prev -> a, next -> b)
+      // so perspective-tilted books are tracked along their true vanishing lines!
+      final prev = cornersPx[(i + 3) % 4];
+      final next = cornersPx[(i + 2) % 4];
+      var r1x = a.x - prev.x;
+      var r1y = a.y - prev.y;
+      final r1Len = math.max(1.0, math.sqrt(r1x * r1x + r1y * r1y));
+      r1x /= r1Len;
+      r1y /= r1Len;
+      var r2x = b.x - next.x;
+      var r2y = b.y - next.y;
+      final r2Len = math.max(1.0, math.sqrt(r2x * r2x + r2y * r2y));
+      r2x /= r2Len;
+      r2y /= r2Len;
+
+      // Normal vectors perpendicular to the two flanking rails for directional gradient checks.
+      final n1x = -r1y;
+      final n1y = r1x;
+      final n2x = -r2y;
+      final n2y = r2x;
+
+      var steps = 0;
+      var fgSteps = 0;
+      var rail1Hits = 0;
+      var rail2Hits = 0;
+
+      // Sample every 4px outward from 10px to maxDepth (skips narrow 3-8px shadows,
+      // and crosses 15-25px desk-colored banners straight into the rest of the book!).
+      for (var d = 10; d <= maxDepth; d += 4) {
+        final laX = a.x + r1x * d;
+        final laY = a.y + r1y * d;
+        final lbX = b.x + r2x * d;
+        final lbY = b.y + r2y * d;
+        if (laX < 3 ||
+            laX > w - 4 ||
+            laY < 3 ||
+            laY > h - 4 ||
+            lbX < 3 ||
+            lbX > w - 4 ||
+            lbY < 3 ||
+            lbY > h - 4) {
+          break;
+        }
+        steps++;
+
+        // Check foreground density across the corridor span [0.16 .. 0.84].
+        var rowFg = 0;
+        const rowSamples = 9;
+        for (var s = 0; s < rowSamples; s++) {
+          final t = 0.16 + 0.68 * (s / (rowSamples - 1));
+          final px = (laX + (lbX - laX) * t).round().clamp(0, w - 1);
+          final py = (laY + (lbY - laY) * t).round().clamp(0, h - 1);
+          if (scoreField[py * w + px] >= fgThresh) rowFg++;
+        }
+        if (rowFg >= 4) fgSteps++;
+
+        // Check whether BOTH flanking physical book edges continue straight along rails 1 & 2!
+        bool railHasEdge(double rx, double ry, double rnx, double rny) {
+          for (var off = -3; off <= 3; off++) {
+            final sx = (rx + rnx * off).round().clamp(1, w - 2);
+            final sy = (ry + rny * off).round().clamp(1, h - 2);
+            final idx = sy * w + sx;
+            final g1 = (feat.gx[idx] * rnx + feat.gy[idx] * rny).abs();
+            final g2 = (feat.coarseGx[idx] * rnx + feat.coarseGy[idx] * rny).abs();
+            if (g1 >= feat.edgeThresh || g2 >= feat.coarseEdgeThresh) {
+              return true;
+            }
+          }
+          return false;
+        }
+
+        if (railHasEdge(laX, laY, n1x, n1y)) rail1Hits++;
+        if (railHasEdge(lbX, lbY, n2x, n2y)) rail2Hits++;
+      }
+
+      if (steps < (minDepth ~/ 4)) continue;
+
+      final fgRatio = fgSteps / steps;
+      final rail1Ratio = rail1Hits / steps;
+      final rail2Ratio = rail2Hits / steps;
+      final minRail = math.min(rail1Ratio, rail2Ratio);
+      final meanRail = (rail1Ratio + rail2Ratio) * 0.5;
+
+      // Trigger ONLY when substantial foreground lies past this side AND BOTH flanking
+      // document edges visibly continue straight past this side!
+      if (fgRatio >= 0.34 && minRail >= 0.38 && meanRail >= 0.50) {
+        final severity = ((fgRatio - 0.25) * 1.15 * meanRail).clamp(0.0, 1.0);
+        penalty *= (1.0 - 0.56 * severity).clamp(0.42, 1.0);
+      }
+    }
+
+    return penalty;
+  }
+
   // ---------------------------------------------------------------------------
   // Stage 4: 1D Coherent Outward Parallel-Edge Expansion
   // ---------------------------------------------------------------------------
 
   /// Sweeps outward along each side's normal whenever foreground content (smooth
-  /// card margin, printed text, or logo) spills outside an initially detected side.
-  ///
-  /// Summing coherent signed gradients, texture-step jumps, and contact-shadow
-  /// troughs across the entire 1D edge span boosts SNR by ~sqrt(N), allowing even
-  /// ultra-low-contrast same-color card edges to lock cleanly!
+  /// card margin, printed text, logo, or book cover continuing past an internal banner)
+  /// spills outside an initially detected side.
   static ScanQuad? _expandClippedSidesOutward(
     ScanQuad initial,
     _ImageFeatures feat,
@@ -1431,9 +1665,8 @@ class DocumentEdgeDetector {
 
     final qCx = cornersPx.fold<double>(0, (s, p) => s + p.x) * 0.25;
     final qCy = cornersPx.fold<double>(0, (s, p) => s + p.y) * 0.25;
-    final fgThresh = math
-        .max(6.5, math.min(feat.deskOtsu * 0.55, feat.borderDeskNoise * 2.15))
-        .clamp(6.5, 36.0);
+    final scoreField = feat.scoreDev;
+    final fgThresh = feat.scoreFgThresh;
 
     final lines = <_Line2D>[];
     var expandedAny = false;
@@ -1458,34 +1691,50 @@ class DocumentEdgeDetector {
         ny = -ny;
       }
 
-      // Check how much foreground spills just outside this side (3px..10px out).
+      // Check BOTH near-outside spill (3..10px) AND deep-corridor spill (16..50px,
+      // which jumps across desk-colored internal banners inside book covers!).
       const samples = 36;
       var outFgCount = 0;
+      var deepFgCount = 0;
       for (var s = 0; s < samples; s++) {
         final t = 0.08 + 0.84 * (s / (samples - 1));
         final px = a.x + dx * t;
         final py = a.y + dy * t;
-        var hit = false;
+        var nearHit = false;
         for (final off in [3.0, 6.0, 10.0]) {
           final ox = (px + nx * off).round().clamp(0, w - 1);
           final oy = (py + ny * off).round().clamp(0, h - 1);
-          if (feat.deskDev[oy * w + ox] >= fgThresh) {
-            hit = true;
+          if (scoreField[oy * w + ox] >= fgThresh) {
+            nearHit = true;
             break;
           }
         }
-        if (hit) outFgCount++;
+        if (nearHit) outFgCount++;
+
+        var deepHit = false;
+        for (final off in [18.0, 32.0, 48.0]) {
+          final ox = (px + nx * off).round();
+          final oy = (py + ny * off).round();
+          if (ox < 3 || ox >= w - 3 || oy < 3 || oy >= h - 3) break;
+          if (scoreField[oy * w + ox] >= fgThresh) {
+            deepHit = true;
+            break;
+          }
+        }
+        if (deepHit) deepFgCount++;
       }
 
       final spillRatio = outFgCount / samples;
+      final deepSpillRatio = deepFgCount / samples;
       final minTrigger = feat.borderTexMedian >= 2.2 ? 0.12 : 0.18;
-      if (spillRatio < minTrigger) {
+      if (spillRatio < minTrigger && deepSpillRatio < 0.45) {
         lines.add(_Line2D.fromPoints(a, b));
         continue;
       }
 
-      // Sweep outward up to 34% of the image along this normal, stopping before image edge.
-      final maxSweep = (math.max(w, h) * 0.34).round();
+      // Sweep outward up to 62% of the image along this normal so a 30%-height banner
+      // or 50%-height half-book can reach the true opposite edge of the full document!
+      final maxSweep = (math.max(w, h) * 0.62).round();
       var bestShift = 0;
       var bestShiftScore = 0.0;
 
@@ -1530,22 +1779,22 @@ class DocumentEdgeDetector {
           final nearInY = (py - ny * 2.5).round().clamp(0, h - 1);
           final midInX = (px - nx * 5.5).round().clamp(0, w - 1);
           final midInY = (py - ny * 5.5).round().clamp(0, h - 1);
-          final nearOutX = (px + nx * 3.0).round().clamp(0, w - 1);
-          final nearOutY = (py + ny * 3.0).round().clamp(0, h - 1);
-          final midOutX = (px + nx * 6.5).round().clamp(0, w - 1);
-          final midOutY = (py + ny * 6.5).round().clamp(0, h - 1);
+          final nearOutX = (px + nx * 3.5).round().clamp(0, w - 1);
+          final nearOutY = (py + ny * 3.5).round().clamp(0, h - 1);
+          final midOutX = (px + nx * 7.5).round().clamp(0, w - 1);
+          final midOutY = (py + ny * 7.5).round().clamp(0, h - 1);
 
           final nearInIdx = nearInY * w + nearInX;
           final midInIdx = midInY * w + midInX;
           final nearOutIdx = nearOutY * w + nearOutX;
           final midOutIdx = midOutY * w + midOutX;
 
-          if (feat.deskDev[nearOutIdx] < fgThresh &&
-              feat.deskDev[midOutIdx] < fgThresh) {
+          if (scoreField[nearOutIdx] < fgThresh &&
+              scoreField[midOutIdx] < fgThresh) {
             cleanOutsideHits++;
           }
-          if (feat.deskDev[nearInIdx] >= fgThresh ||
-              feat.deskDev[midInIdx] >= fgThresh) {
+          if (scoreField[nearInIdx] >= fgThresh ||
+              scoreField[midInIdx] >= fgThresh) {
             fgInsideHits++;
           }
 
@@ -1584,9 +1833,11 @@ class DocumentEdgeDetector {
 
         if (lineSignal < 0.68) continue;
 
-        // Favor clean desk outside and genuine foreground enclosed inside.
+        // Favor clean desk outside and genuine foreground enclosed inside, with a mild
+        // outward-reach preference so we don't stall on an intermediate internal banner.
+        final reachBonus = 1.0 + (d / math.max(1.0, maxSweep.toDouble())) * 0.18;
         final candidateScore =
-            lineSignal * cleanOutRatio * (0.45 + 0.55 * fgInRatio);
+            lineSignal * cleanOutRatio * (0.45 + 0.55 * fgInRatio) * reachBonus;
         if (candidateScore > bestShiftScore) {
           bestShiftScore = candidateScore;
           bestShift = d;
@@ -1645,10 +1896,9 @@ class DocumentEdgeDetector {
 
     final qCx = cornersPx.fold<double>(0, (s, p) => s + p.x) * 0.25;
     final qCy = cornersPx.fold<double>(0, (s, p) => s + p.y) * 0.25;
-    final fgThresh = math
-        .max(6.5, math.min(feat.deskOtsu * 0.55, feat.borderDeskNoise * 2.15))
-        .clamp(6.5, 36.0);
-    final checkExterior = feat.deskOtsu >= 14.0 || feat.borderTexMedian >= 2.2;
+    final scoreField = feat.scoreDev;
+    final fgThresh = feat.scoreFgThresh;
+    final checkExterior = feat.scoreOtsu >= 14.0 || feat.borderTexMedian >= 2.2;
 
     final fittedLines = <_Line2D>[];
 
@@ -1684,15 +1934,15 @@ class DocumentEdgeDetector {
 
         // Guard against inward pull onto adjacent internal magnetic stripes or printed text!
         if (checkExterior && resp > 0.0) {
-          final ox = (bx + nx * (off + 3.0)).round().clamp(0, w - 1);
-          final oy = (by + ny * (off + 3.0)).round().clamp(0, h - 1);
-          final outIsFg = feat.deskDev[oy * w + ox] >= fgThresh;
+          final ox = (bx + nx * (off + 3.5)).round().clamp(0, w - 1);
+          final oy = (by + ny * (off + 3.5)).round().clamp(0, h - 1);
+          final outIsFg = scoreField[oy * w + ox] >= fgThresh;
           if (outIsFg) {
             resp *= 0.22;
           } else {
             final ix = (bx + nx * (off - 2.5)).round().clamp(0, w - 1);
             final iy = (by + ny * (off - 2.5)).round().clamp(0, h - 1);
-            if (feat.deskDev[iy * w + ix] >= fgThresh) {
+            if (scoreField[iy * w + ix] >= fgThresh) {
               resp *= 1.12;
             }
           }
@@ -2231,6 +2481,10 @@ class _ImageFeatures {
     required this.cannyCoarse,
     required this.deskDev,
     required this.bgColorDist,
+    required this.scoreDev,
+    required this.scoreOtsu,
+    required this.scoreFgThresh,
+    required this.isColorSeparated,
     required this.deskOtsu,
     required this.borderDeskNoise,
     required this.edgeThresh,
@@ -2259,6 +2513,10 @@ class _ImageFeatures {
   final Uint8List cannyCoarse;
   final Float32List deskDev;
   final Float32List bgColorDist;
+  final Float32List scoreDev;
+  final double scoreOtsu;
+  final double scoreFgThresh;
+  final bool isColorSeparated;
   final double deskOtsu;
   final double borderDeskNoise;
   final double edgeThresh;
