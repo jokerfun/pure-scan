@@ -27,7 +27,12 @@
 
 ### 4. 证件 A4 1:1 拼版与多格式导出 | ID Card 1:1 A4 Combo & Multi-Format Export
 - 身份证/证件正反面按 ISO 7810 ID-1（85.6×54mm）1:1 物理比例居中排版至 200 DPI 标准 A4。
-- 支持多页 PDF（A4 / Letter / 原图尺寸、页边距、可选页码）、竖向拼接长图、高清 JPG、无损 PNG。
+- 支持多页 PDF（A4 / Letter / 原图尺寸、页边距、可选页码）、**Word（`.docx`）**、**纯文本（`.txt`）**、竖向拼接长图、高清 JPG、无损 PNG。
+
+### 5. 纯离线中英文 OCR 识字 & 转 Word（`.docx`）| Offline OCR & Word Export
+- **原生端侧离线 OCR**：Android 静态内嵌 ML Kit 中文+英文模型（无需 Google Play 服务，Release 清单移除 `INTERNET` 及遥测服务），iOS 调用系统原生 Apple Vision，零云端传输。
+- **图文对照校对 & 首页全文检索**：点击原图文字框高亮定位、自由编辑修正并持久化到本地文档库，首页搜索框支持直接按扫描正文内容检索。
+- **纯 Dart 标准 `.docx` 生成**：支持「智能可编辑排版」（自动识别标题、首行缩进段落、对齐及多列表格）与「原图 + 文字对照」双模式，WPS / Microsoft Word 直接打开编辑。
 
 ---
 

@@ -4,6 +4,7 @@ import 'dart:typed_data';
 
 import 'package:path_provider/path_provider.dart';
 
+import '../models/ocr_result.dart';
 import '../models/scan_document.dart';
 import '../models/scan_filter.dart';
 import '../models/scan_quad.dart';
@@ -76,6 +77,11 @@ class _IoVaultStorage implements LocalVaultStorage {
                 height: (pm['height'] as num?)?.toInt() ?? 0,
                 rawFilePath: rawFile.path,
                 processedFilePath: procFile.path,
+                ocrResult: pm['ocrResult'] is Map<String, dynamic>
+                    ? OcrPageResult.fromJson(
+                        pm['ocrResult'] as Map<String, dynamic>,
+                      )
+                    : null,
               ),
             );
           }

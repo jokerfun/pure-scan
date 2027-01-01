@@ -1,5 +1,6 @@
 import 'dart:typed_data';
 
+import 'ocr_result.dart';
 import 'scan_filter.dart';
 import 'scan_quad.dart';
 import 'watermark_config.dart';
@@ -18,6 +19,7 @@ class ScanPage {
     this.height = 0,
     this.rawFilePath,
     this.processedFilePath,
+    this.ocrResult,
   });
 
   final String id;
@@ -37,6 +39,11 @@ class ScanPage {
   final String? rawFilePath;
   final String? processedFilePath;
 
+  /// Optional cached on-device OCR text & block coordinates for full-text search and Word export.
+  final OcrPageResult? ocrResult;
+
+  bool get hasOcrText => ocrResult?.hasText ?? false;
+
   ScanPage copyWith({
     String? id,
     DateTime? createdAt,
@@ -49,6 +56,8 @@ class ScanPage {
     int? height,
     String? rawFilePath,
     String? processedFilePath,
+    OcrPageResult? ocrResult,
+    bool clearOcr = false,
   }) =>
       ScanPage(
         id: id ?? this.id,
@@ -62,6 +71,7 @@ class ScanPage {
         height: height ?? this.height,
         rawFilePath: rawFilePath ?? this.rawFilePath,
         processedFilePath: processedFilePath ?? this.processedFilePath,
+        ocrResult: clearOcr ? null : (ocrResult ?? this.ocrResult),
       );
 
   Map<String, dynamic> toMetadataJson() => {
@@ -74,6 +84,7 @@ class ScanPage {
         'height': height,
         'rawFilePath': rawFilePath,
         'processedFilePath': processedFilePath,
+        if (ocrResult != null) 'ocrResult': ocrResult!.toJson(),
       };
 }
 
@@ -105,6 +116,13 @@ class ScanDocument {
   int get pageCount => pages.length;
 
   ScanPage? get coverPage => pages.isEmpty ? null : pages.first;
+
+  bool get hasOcrText => pages.any((p) => p.hasOcrText);
+
+  String get combinedOcrText => pages
+      .map((p) => p.ocrResult?.fullText.trim() ?? '')
+      .where((t) => t.isNotEmpty)
+      .join('\n\n');
 
   ScanDocument copyWith({
     String? id,

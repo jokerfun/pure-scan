@@ -1,20 +1,24 @@
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
+import '../engine/docx_generator.dart';
 import '../engine/export_engine.dart';
 import '../engine/watermark_painter.dart';
+import '../models/ocr_result.dart';
 import '../models/scan_document.dart';
 import '../models/watermark_config.dart';
 import '../services/file_exporter.dart';
+import '../services/ocr_service.dart';
 import '../state/app_controller.dart';
 import 'watermark_studio_screen.dart';
 
-/// Bottom sheet export studio supporting PDF, Long Stitched Image, JPG, and PNG,
-/// with transparent watermark status indicator (clean by default or custom user mark).
+/// Bottom sheet export studio supporting PDF, Word (.docx), Plain Text (.txt),
+/// Long Stitched Image, JPG, and PNG, with transparent watermark status indicator.
 Future<void> showExportSheet({
   required BuildContext context,
   required ScanDocument document,
   required AppController controller,
+  ExportFormat initialFormat = ExportFormat.pdf,
 }) {
   return showModalBottomSheet<void>(
     context: context,
@@ -24,6 +28,7 @@ Future<void> showExportSheet({
     builder: (ctx) => _ExportSheetBody(
       initialDocument: document,
       controller: controller,
+      initialFormat: initialFormat,
     ),
   );
 }
@@ -32,10 +37,12 @@ class _ExportSheetBody extends StatefulWidget {
   const _ExportSheetBody({
     required this.initialDocument,
     required this.controller,
+    required this.initialFormat,
   });
 
   final ScanDocument initialDocument;
   final AppController controller;
+  final ExportFormat initialFormat;
 
   @override
   State<_ExportSheetBody> createState() => _ExportSheetBodyState();
@@ -43,13 +50,15 @@ class _ExportSheetBody extends StatefulWidget {
 
 class _ExportSheetBodyState extends State<_ExportSheetBody> {
   late ScanDocument _doc;
-  ExportOptions _options = const ExportOptions();
+  late ExportOptions _options;
   bool _exporting = false;
+  String? _statusMessage;
 
   @override
   void initState() {
     super.initState();
     _doc = widget.initialDocument;
+    _options = ExportOptions(format: widget.initialFormat);
   }
 
   Future<void> _editWatermark() async {
@@ -71,92 +80,189 @@ class _ExportSheetBodyState extends State<_ExportSheetBody> {
     }
   }
 
+  Future<List<ScanPage>> _ensurePagesOcr() async {
+    final s = widget.controller.strings;
+    final pages = List<ScanPage>.from(_doc.pages);
+    var updatedAny = false;
+    for (var i = 0; i < pages.length; i++) {
+      if (pages[i].ocrResult != null) continue;
+      if (mounted) {
+        setState(() {
+          _statusMessage = s.ocrBatchProgress(i + 1, pages.length);
+        });
+      }
+      try {
+        final raw = await OcrService.recognizePage(pages[i].processedBytes);
+        final clean = OcrLayoutAnalyzer.toCleanPlainText(raw);
+        pages[i] = pages[i].copyWith(
+          ocrResult: raw.copyWith(
+            fullText: clean.isNotEmpty ? clean : raw.fullText,
+            recognizedAt: DateTime.now(),
+          ),
+        );
+        updatedAny = true;
+      } on OcrUnavailableException {
+        if (_options.format == ExportFormat.txt && !_doc.hasOcrText) {
+          rethrow;
+        }
+      }
+    }
+    if (updatedAny) {
+      final newDoc = _doc.copyWith(pages: pages);
+      await widget.controller.updateDocument(newDoc);
+      if (mounted) {
+        setState(() => _doc = newDoc);
+      }
+    }
+    return pages;
+  }
+
   Future<void> _runExport({required bool share}) async {
     if (_exporting || _doc.pages.isEmpty) return;
-    setState(() => _exporting = true);
+    setState(() {
+      _exporting = true;
+      _statusMessage = null;
+    });
     final s = widget.controller.strings;
 
     try {
-      // 1. Apply user's custom watermark if enabled; otherwise keep 100% untouched.
-      final renderedPages = <Uint8List>[];
-      for (final page in _doc.pages) {
-        if (_doc.watermark.isActive) {
-          final marked = await WatermarkCanvasRenderer.renderWatermarkedImageBytes(
-            page.processedBytes,
-            _doc.watermark,
-            jpegQuality: _options.jpegQuality,
-            asPng: _options.format == ExportFormat.png,
-          );
-          renderedPages.add(marked);
-        } else if (_options.format == ExportFormat.png) {
-          renderedPages.add(
-            await ExportEngine.reencodeImage(
-              page.processedBytes,
-              asPng: true,
-            ),
-          );
-        } else {
-          renderedPages.add(page.processedBytes);
-        }
-      }
-
       final baseName = _doc.title.trim().isEmpty ? 'LocalScan' : _doc.title.trim();
       final items = <ExportedFileItem>[];
 
-      switch (_options.format) {
-        case ExportFormat.pdf:
-          final pdfBytes = await ExportEngine.buildPdf(
-            pageImages: renderedPages,
-            options: _options,
+      if (_options.format == ExportFormat.docx ||
+          _options.format == ExportFormat.txt) {
+        final pages = await _ensurePagesOcr();
+        final docxInputs = <DocxPageInput>[];
+        for (final p in pages) {
+          Uint8List? imgBytes;
+          if (_options.format == ExportFormat.docx &&
+              (_options.docxMode == DocxExportMode.imageAndText ||
+                  !p.hasOcrText)) {
+            imgBytes = _doc.watermark.isActive
+                ? await WatermarkCanvasRenderer.renderWatermarkedImageBytes(
+                    p.processedBytes,
+                    _doc.watermark,
+                    jpegQuality: _options.jpegQuality,
+                  )
+                : p.processedBytes;
+          }
+          docxInputs.add(
+            DocxPageInput(
+              ocr: p.ocrResult ?? const OcrPageResult.empty(),
+              imageBytes: imgBytes,
+              imageWidth: p.width,
+              imageHeight: p.height,
+              overrideText: p.ocrResult?.fullText,
+            ),
+          );
+        }
+
+        if (_options.format == ExportFormat.docx) {
+          final docxBytes = DocxGenerator.buildDocx(
+            pages: docxInputs,
+            mode: _options.docxMode,
             documentTitle: baseName,
+            includePageHeaders: pages.length > 1,
           );
           items.add(
             ExportedFileItem(
-              filename: '$baseName.pdf',
-              bytes: pdfBytes,
-              mimeType: 'application/pdf',
+              filename: '$baseName.docx',
+              bytes: docxBytes,
+              mimeType:
+                  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
             ),
           );
-          break;
-        case ExportFormat.longImage:
-          final longBytes = await ExportEngine.stitchLongImage(
-            renderedPages,
-            jpegQuality: _options.jpegQuality,
-          );
+        } else {
+          final txtBytes = DocxGenerator.buildPlainTextBytes(pages: docxInputs);
           items.add(
             ExportedFileItem(
-              filename: '${baseName}_long.jpg',
-              bytes: longBytes,
-              mimeType: 'image/jpeg',
+              filename: '$baseName.txt',
+              bytes: txtBytes,
+              mimeType: 'text/plain',
             ),
           );
-          break;
-        case ExportFormat.jpg:
-          for (var i = 0; i < renderedPages.length; i++) {
-            final suffix =
-                renderedPages.length > 1 ? '_p${i + 1}' : '';
+        }
+      } else {
+        // 1. Apply user's custom watermark if enabled; otherwise keep 100% untouched.
+        final renderedPages = <Uint8List>[];
+        for (final page in _doc.pages) {
+          if (_doc.watermark.isActive) {
+            final marked =
+                await WatermarkCanvasRenderer.renderWatermarkedImageBytes(
+              page.processedBytes,
+              _doc.watermark,
+              jpegQuality: _options.jpegQuality,
+              asPng: _options.format == ExportFormat.png,
+            );
+            renderedPages.add(marked);
+          } else if (_options.format == ExportFormat.png) {
+            renderedPages.add(
+              await ExportEngine.reencodeImage(
+                page.processedBytes,
+                asPng: true,
+              ),
+            );
+          } else {
+            renderedPages.add(page.processedBytes);
+          }
+        }
+
+        switch (_options.format) {
+          case ExportFormat.pdf:
+            final pdfBytes = await ExportEngine.buildPdf(
+              pageImages: renderedPages,
+              options: _options,
+              documentTitle: baseName,
+            );
             items.add(
               ExportedFileItem(
-                filename: '$baseName$suffix.jpg',
-                bytes: renderedPages[i],
+                filename: '$baseName.pdf',
+                bytes: pdfBytes,
+                mimeType: 'application/pdf',
+              ),
+            );
+            break;
+          case ExportFormat.longImage:
+            final longBytes = await ExportEngine.stitchLongImage(
+              renderedPages,
+              jpegQuality: _options.jpegQuality,
+            );
+            items.add(
+              ExportedFileItem(
+                filename: '${baseName}_long.jpg',
+                bytes: longBytes,
                 mimeType: 'image/jpeg',
               ),
             );
-          }
-          break;
-        case ExportFormat.png:
-          for (var i = 0; i < renderedPages.length; i++) {
-            final suffix =
-                renderedPages.length > 1 ? '_p${i + 1}' : '';
-            items.add(
-              ExportedFileItem(
-                filename: '$baseName$suffix.png',
-                bytes: renderedPages[i],
-                mimeType: 'image/png',
-              ),
-            );
-          }
-          break;
+            break;
+          case ExportFormat.jpg:
+            for (var i = 0; i < renderedPages.length; i++) {
+              final suffix = renderedPages.length > 1 ? '_p${i + 1}' : '';
+              items.add(
+                ExportedFileItem(
+                  filename: '$baseName$suffix.jpg',
+                  bytes: renderedPages[i],
+                  mimeType: 'image/jpeg',
+                ),
+              );
+            }
+            break;
+          case ExportFormat.png:
+            for (var i = 0; i < renderedPages.length; i++) {
+              final suffix = renderedPages.length > 1 ? '_p${i + 1}' : '';
+              items.add(
+                ExportedFileItem(
+                  filename: '$baseName$suffix.png',
+                  bytes: renderedPages[i],
+                  mimeType: 'image/png',
+                ),
+              );
+            }
+            break;
+          case ExportFormat.docx:
+          case ExportFormat.txt:
+            break;
+        }
       }
 
       final result = await exportFiles(
@@ -176,8 +282,23 @@ class _ExportSheetBodyState extends State<_ExportSheetBody> {
           ),
         ),
       );
+    } on OcrUnavailableException {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(s.ocrUnavailableWeb)),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('${s.exportFailed}: $e')),
+      );
     } finally {
-      if (mounted) setState(() => _exporting = false);
+      if (mounted) {
+        setState(() {
+          _exporting = false;
+          _statusMessage = null;
+        });
+      }
     }
   }
 
@@ -283,6 +404,24 @@ class _ExportSheetBodyState extends State<_ExportSheetBody> {
                   ),
                 ),
                 ChoiceChip(
+                  key: const Key('export_format_docx'),
+                  selected: _options.format == ExportFormat.docx,
+                  avatar: const Icon(Icons.article_outlined, size: 17),
+                  label: Text(s.formatDocx),
+                  onSelected: (_) => setState(
+                    () => _options = _options.copyWith(format: ExportFormat.docx),
+                  ),
+                ),
+                ChoiceChip(
+                  key: const Key('export_format_txt'),
+                  selected: _options.format == ExportFormat.txt,
+                  avatar: const Icon(Icons.notes_rounded, size: 17),
+                  label: Text(s.formatTxt),
+                  onSelected: (_) => setState(
+                    () => _options = _options.copyWith(format: ExportFormat.txt),
+                  ),
+                ),
+                ChoiceChip(
                   key: const Key('export_format_longImage'),
                   selected: _options.format == ExportFormat.longImage,
                   avatar: const Icon(Icons.view_day_outlined, size: 17),
@@ -312,6 +451,48 @@ class _ExportSheetBodyState extends State<_ExportSheetBody> {
                 ),
               ],
             ),
+
+            if (_options.format == ExportFormat.docx) ...[
+              const SizedBox(height: 14),
+              Text(
+                s.docxModeLabel,
+                style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w700),
+              ),
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 8,
+                runSpacing: 6,
+                children: [
+                  ChoiceChip(
+                    key: const Key('export_docx_editable'),
+                    selected: _options.docxMode == DocxExportMode.editableLayout,
+                    label: Text(s.docxModeEditable),
+                    onSelected: (_) => setState(
+                      () => _options = _options.copyWith(
+                        docxMode: DocxExportMode.editableLayout,
+                      ),
+                    ),
+                  ),
+                  ChoiceChip(
+                    key: const Key('export_docx_image_text'),
+                    selected: _options.docxMode == DocxExportMode.imageAndText,
+                    label: Text(s.docxModeImageText),
+                    onSelected: (_) => setState(
+                      () => _options = _options.copyWith(
+                        docxMode: DocxExportMode.imageAndText,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 6),
+              Text(
+                _options.docxMode == DocxExportMode.editableLayout
+                    ? s.docxModeEditableDesc
+                    : s.docxModeImageTextDesc,
+                style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
+              ),
+            ],
 
             if (_options.format == ExportFormat.pdf) ...[
               const SizedBox(height: 14),
@@ -394,7 +575,11 @@ class _ExportSheetBodyState extends State<_ExportSheetBody> {
               ),
             ],
 
-            if (_options.format != ExportFormat.png) ...[
+            if (_options.format == ExportFormat.pdf ||
+                _options.format == ExportFormat.longImage ||
+                _options.format == ExportFormat.jpg ||
+                (_options.format == ExportFormat.docx &&
+                    _options.docxMode == DocxExportMode.imageAndText)) ...[
               const SizedBox(height: 8),
               Text(
                 s.imageQuality,
@@ -432,10 +617,26 @@ class _ExportSheetBodyState extends State<_ExportSheetBody> {
             const SizedBox(height: 18),
 
             if (_exporting)
-              const Center(
+              Center(
                 child: Padding(
-                  padding: EdgeInsets.symmetric(vertical: 12),
-                  child: CircularProgressIndicator(),
+                  padding: const EdgeInsets.symmetric(vertical: 12),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const CircularProgressIndicator(),
+                      if (_statusMessage != null) ...[
+                        const SizedBox(height: 10),
+                        Text(
+                          _statusMessage!,
+                          style: TextStyle(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w600,
+                            color: cs.primary,
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
                 ),
               )
             else

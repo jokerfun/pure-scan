@@ -92,7 +92,9 @@ class AppController extends ChangeNotifier {
       }
       if (q.isEmpty) return true;
       final folderText = strings.folderLabel(doc.folder).toLowerCase();
-      return doc.title.toLowerCase().contains(q) || folderText.contains(q);
+      return doc.title.toLowerCase().contains(q) ||
+          folderText.contains(q) ||
+          doc.combinedOcrText.toLowerCase().contains(q);
     }).toList();
   }
 

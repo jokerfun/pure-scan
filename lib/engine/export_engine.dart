@@ -5,11 +5,15 @@ import 'package:image/image.dart' as img;
 import 'package:pdf/pdf.dart';
 import 'package:pdf/widgets.dart' as pw;
 
+import 'docx_generator.dart';
+
 enum ExportFormat {
   pdf,
+  docx,
+  txt,
+  longImage,
   jpg,
   png,
-  longImage,
 }
 
 enum PdfPageSizeOption {
@@ -25,6 +29,7 @@ class ExportOptions {
     this.marginPt = 0.0,
     this.jpegQuality = 90,
     this.includePageNumbers = false,
+    this.docxMode = DocxExportMode.editableLayout,
   });
 
   final ExportFormat format;
@@ -32,6 +37,7 @@ class ExportOptions {
   final double marginPt;
   final int jpegQuality;
   final bool includePageNumbers;
+  final DocxExportMode docxMode;
 
   ExportOptions copyWith({
     ExportFormat? format,
@@ -39,6 +45,7 @@ class ExportOptions {
     double? marginPt,
     int? jpegQuality,
     bool? includePageNumbers,
+    DocxExportMode? docxMode,
   }) =>
       ExportOptions(
         format: format ?? this.format,
@@ -46,6 +53,7 @@ class ExportOptions {
         marginPt: marginPt ?? this.marginPt,
         jpegQuality: jpegQuality ?? this.jpegQuality,
         includePageNumbers: includePageNumbers ?? this.includePageNumbers,
+        docxMode: docxMode ?? this.docxMode,
       );
 }
 

@@ -228,7 +228,7 @@ class SettingsScreen extends StatelessWidget {
                       leading: const Icon(Icons.info_outline_rounded),
                       title: Text(s.appVersionLabel),
                       trailing: Text(
-                        'Local Scan v1.0.3',
+                        'Local Scan v1.1.0',
                         style: TextStyle(
                           fontSize: 13,
                           fontWeight: FontWeight.w600,

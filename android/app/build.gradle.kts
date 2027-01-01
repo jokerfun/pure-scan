@@ -72,6 +72,10 @@ android {
                 // Local contributor fallback only; CI release workflow enforces real release signing.
                 signingConfigs.getByName("debug")
             }
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro",
+            )
         }
     }
 }
@@ -84,4 +88,10 @@ kotlin {
 
 flutter {
     source = "../.."
+}
+
+dependencies {
+    // Statically bundled ML Kit Chinese + Latin/English OCR model (~5-6 MB per ABI).
+    // Works 100% offline on all Android devices including domestic ROMs without GMS.
+    implementation("com.google.mlkit:text-recognition-chinese:16.0.1")
 }

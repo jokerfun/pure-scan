@@ -15,6 +15,7 @@ class DocumentCard extends StatelessWidget {
     required this.onWatermark,
     required this.onRename,
     required this.onDelete,
+    this.onOcr,
   });
 
   final ScanDocument document;
@@ -24,6 +25,7 @@ class DocumentCard extends StatelessWidget {
   final VoidCallback onWatermark;
   final VoidCallback onRename;
   final VoidCallback onDelete;
+  final VoidCallback? onOcr;
 
   @override
   Widget build(BuildContext context) {
@@ -87,6 +89,13 @@ class DocumentCard extends StatelessWidget {
                             bg: cs.secondary.withValues(alpha: 0.14),
                             fg: cs.secondary,
                           ),
+                        if (document.hasOcrText)
+                          _MiniBadge(
+                            label: strings.ocrDoneBadge,
+                            icon: Icons.text_fields_rounded,
+                            bg: const Color(0xFF0369A1).withValues(alpha: 0.12),
+                            fg: const Color(0xFF0369A1),
+                          ),
                         _MiniBadge(
                           label: document.watermark.isActive
                               ? strings.watermarkOnBadge
@@ -144,6 +153,9 @@ class DocumentCard extends StatelessWidget {
                     icon: Icon(Icons.more_horiz_rounded, color: cs.onSurfaceVariant),
                     onSelected: (value) {
                       switch (value) {
+                        case 'ocr':
+                          onOcr?.call();
+                          break;
                         case 'watermark':
                           onWatermark();
                           break;
@@ -156,6 +168,17 @@ class DocumentCard extends StatelessWidget {
                       }
                     },
                     itemBuilder: (context) => [
+                      if (onOcr != null)
+                        PopupMenuItem(
+                          value: 'ocr',
+                          child: Row(
+                            children: [
+                              const Icon(Icons.text_fields_rounded, size: 18),
+                              const SizedBox(width: 10),
+                              Text(strings.ocrAndWordAction),
+                            ],
+                          ),
+                        ),
                       PopupMenuItem(
                         value: 'watermark',
                         child: Row(

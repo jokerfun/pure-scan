@@ -59,11 +59,17 @@ jobs:
           LOCALSCAN_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          TAG="${GITHUB_REF_NAME}"
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          else
+            PUB_VER=$(grep '^version:' pubspec.yaml | awk '{print $2}' | cut -d'+' -f1)
+            TAG="v${PUB_VER}-draft"
+          fi
+          echo "RELEASE_TAG=${TAG}" >> "$GITHUB_ENV"
           BUILD_TOOLS_DIR=$(dirname "$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n 1)")
           APKSIGNER="$BUILD_TOOLS_DIR/apksigner"
           AAPT2="$BUILD_TOOLS_DIR/aapt2"
-          echo "Using build-tools: $BUILD_TOOLS_DIR"
+          echo "Using build-tools: $BUILD_TOOLS_DIR (TAG=$TAG)"
 
           mkdir -p release_assets
 
@@ -85,7 +91,7 @@ jobs:
             local sig_info
             sig_info=$("$APKSIGNER" verify --min-sdk-version 21 --verbose --print-certs "$out")
             echo "=== Signature verified for $(basename "$out") ==="
-            echo "$sig_info" | head -n 12
+            printf '%s\n' "$sig_info" | sed -n '1,12p'
 
             if echo "$sig_info" | grep -qi "Android Debug"; then
               echo "ERROR: APK is signed with Debug certificate!"
@@ -100,11 +106,14 @@ jobs:
 
             local perms
             perms=$("$AAPT2" dump permissions "$out")
-            if echo "$perms" | grep -q "android.permission.INTERNET"; then
-              echo "ERROR: Release APK unexpectedly requests INTERNET permission!"
+            if echo "$perms" | grep -qE "android.permission.(INTERNET|ACCESS_NETWORK_STATE)"; then
+              echo "ERROR: Release APK unexpectedly requests network permission!"
+              echo "$perms"
               exit 1
             fi
-            "$AAPT2" dump badging "$out" | head -n 3
+            local badging
+            badging=$("$AAPT2" dump badging "$out")
+            printf '%s\n' "$badging" | sed -n '1,3p'
           }
 
           sign_and_verify build/app/outputs/flutter-apk/app-arm64-v8a-release.apk "release_assets/LocalScan-${TAG}-android-arm64-v8a.apk"
@@ -114,40 +123,67 @@ jobs:
           (cd release_assets && sha256sum LocalScan-*.apk > SHA256SUMS.txt)
           cat release_assets/SHA256SUMS.txt
 
-      - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Upload Signed APKs as Workflow Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LocalScan-${{ env.RELEASE_TAG }}-apks
+          path: release_assets/*
+          retention-days: 14
+
+      - name: Publish GitHub Release (Public on v* tag, Private Draft on workflow_dispatch)
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ env.RELEASE_TAG }}
+          IS_DRAFT: ${{ github.event_name == 'workflow_dispatch' }}
         run: |
-          cat > release_notes.md <<EOF
-          ## Local Scan ${TAG}
+          set -euo pipefail
+          cat > release_notes.md <<'EOF'
+          ## Local Scan __TAG__
 
           无广告 · 默认 100% 无水印（支持中文自定义防盗水印） · 纯本地离线中英双语文档与卡片扫描 App。
           Ad-Free · Zero Forced Watermark (Customizable) · 100% Offline Bilingual Document & Card Scanner.
 
           ### 更新亮点 | What's New
-          - **端侧边缘识别引擎全面升级至 v3（彻底解决背景颜色相近识别不清晰问题）**：
-            - 新增限幅 `5×5` **微纹理平滑度图**与纹理梯度，在米黄卡片放同色编织桌布、浅灰纸页放同色桌垫等场景下精准区分光滑表面与背景纹理；
-            - 新增**双尺度抗噪梯度 + 饱和权重霍夫投票 + 1D 一致性外扩扫描 + 防内拉亚像素直线拟合**，不再被银行卡黑磁条、印刷小字或绘本深色插画截断，完整保留卡片边缘电话/Logo 与书页白底文字区；
-            - 新增 **1px 极细贴边接触阴影闭环提取**与外框包含优先，即便卡片/白纸与光滑桌面完全零色差（`ΔRGB = 0`）也能准确锁定四角。
-          - **支持直接覆盖升级（永久正式 v1 + v2 + v3 签名）**：
-            - 若手机已安装 `v1.0.2`，直接安装本版 APK 即可**自动覆盖升级**，保留全部本地文档与自定义水印模板；
-            - 若当前仍是更早的 `v1.0.0` / `v1.0.1`（临时测试密钥），首次升级请先卸载旧版一次，之后所有版本均可无痛覆盖安装。
+          - **纯离线中英文文字识别（OCR）与图文对照校对**：
+            - Android 端静态内嵌 Google ML Kit 中文+英文离线模型（**免 GMS，华为/小米/OPPO/vivo 国行手机离线即用**），iOS 端调用系统原生 Apple Vision，端侧毫秒级识字，**Release 安装包继续保持 0 `INTERNET` 权限**；
+            - 新增「图文对照校对页」：上方原图高亮可点击文字框定位，下方自由编辑修正，支持多页一键批量识字、一键复制全文与导出 `.txt`。
+          - **扫描件一键转 Word（`.docx`）**：
+            - 纯 Dart 端侧生成标准 Microsoft Word / WPS `.docx`（自带中文字体声明），支持「**智能可编辑排版**」（自动还原标题、首行缩进段落、对齐方式及多列表格）与「**原图 + 文字对照**」双模式，零强制水印、零云端上传。
+          - **本地 OCR 全文检索**：
+            - 已识别文字自动缓存在本地文档库，首页搜索框支持直接搜文档内正文关键词，文档卡片自动显示「已识字 / OCR」标记。
+          - **直接覆盖升级**：
+            - 已安装 `v1.0.2` / `v1.0.3` 的手机直接安装即可**无痛覆盖升级**，保留全部本地文档与自定义水印模板。
 
           ### 下载说明 | Downloads (Android 7.0+)
-          - **\`LocalScan-${TAG}-android-arm64-v8a.apk\`（推荐 / Recommended）**：现代 64 位 Android 手机首选，体积约 21 MB。
-          - **\`LocalScan-${TAG}-android-armeabi-v7a.apk\`**：老款 32 位 ARM Android 手机 / Older 32-bit ARM devices.
-          - **\`LocalScan-${TAG}-android-universal.apk\`**：全架构通用安装包 / Universal APK.
+          - **`LocalScan-__TAG__-android-arm64-v8a.apk`（推荐 / Recommended）**：现代 64 位 Android 手机首选，体积约 35 MB（静态内置中英文离线 OCR 模型，免下载即装即用）。
+          - **`LocalScan-__TAG__-android-armeabi-v7a.apk`**：老款 32 位 ARM Android 手机 / Older 32-bit ARM devices（约 30 MB）。
+          - **`LocalScan-__TAG__-android-universal.apk`**：全架构通用安装包 / Universal APK。
 
           ### 官方正式签名指纹与隐私门禁 | Release Certificate & Privacy Audit
-          - **Certificate DN**：\`CN=Local Scan, OU=Mobile, O=Local Scan Open Source, L=Global, ST=Global, C=CN\`
-          - **SHA-256**：\`35:3F:2C:E8:FF:4D:34:F0:32:08:E7:16:F4:3A:D8:3B:DD:AB:BB:A6:37:20:4F:70:5F:8A:4C:EF:23:9B:9E:2A\`
+          - **Certificate DN**：`CN=Local Scan, OU=Mobile, O=Local Scan Open Source, L=Global, ST=Global, C=CN`
+          - **SHA-256**：`35:3F:2C:E8:FF:4D:34:F0:32:08:E7:16:F4:3A:D8:3B:DD:AB:BB:A6:37:20:4F:70:5F:8A:4C:EF:23:9B:9E:2A`
           - **签名方案**：APK Signature Scheme **v1 + v2 + v3**（GitHub Actions `apksigner` 自动门禁校验）
-          - **零网络权限**：经 \`aapt2 dump permissions\` 校验，**零 \`INTERNET\` 权限**、零广告 SDK、零埋点上传。
+          - **零网络权限**：经 `aapt2 dump permissions` 校验，**零 `INTERNET` 与 `ACCESS_NETWORK_STATE` 权限**、零广告 SDK、零埋点上传。
           EOF
-          sed -i 's/^          //' release_notes.md
-          gh release create "$TAG" \
-            --title "${TAG} — Local Scan" \
-            --notes-file release_notes.md \
-            release_assets/*
+          sed -i "s/^          //; s/__TAG__/${TAG}/g" release_notes.md
+
+          if [ "$IS_DRAFT" = "true" ]; then
+            # Replace any older draft release for the same preview tag
+            OLD_IDS=$(gh api "repos/${GITHUB_REPOSITORY}/releases" --jq ".[] | select(.draft == true and .tag_name == \"${TAG}\") | .id" || true)
+            for rid in $OLD_IDS; do
+              gh api -X DELETE "repos/${GITHUB_REPOSITORY}/releases/${rid}" || true
+            done
+            gh release create "$TAG" \
+              --draft \
+              --prerelease \
+              --target "${GITHUB_SHA}" \
+              --title "${TAG} — Local Scan (真机验收草稿)" \
+              --notes-file release_notes.md \
+              release_assets/*
+          else
+            gh release create "$TAG" \
+              --title "${TAG} — Local Scan" \
+              --notes-file release_notes.md \
+              release_assets/*
+          fi

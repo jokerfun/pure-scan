@@ -14,7 +14,9 @@ class AppStrings {
   String get langToggleTooltip => isZh ? 'Switch to English' : '切换为简体中文';
 
   // Home screen
-  String get searchHint => isZh ? '搜索文档名称或分类...' : 'Search documents or folders...';
+  String get searchHint => isZh
+      ? '搜索文档名称、分类或已识别文字...'
+      : 'Search titles, folders, or OCR text...';
   String get allDocs => isZh ? '全部' : 'All';
   String get folderDefault => isZh ? '文档' : 'Docs';
   String get folderIdCard => isZh ? '证件' : 'ID Cards';
@@ -46,8 +48,8 @@ class AppStrings {
 
   String get emptyTitle => isZh ? '还没有扫描文档' : 'No scanned documents yet';
   String get emptySubtitle => isZh
-      ? '完全离线运行，绝无广告与强制水印。\n支持拍照、相册批量导入或证件正反面 1:1 拼版。'
-      : '100% on-device offline processing with zero ads and zero forced watermarks.\nScan via camera, gallery, or ID card A4 mode.';
+      ? '完全离线运行，绝无广告与强制水印。\n支持拍照、相册批量导入、离线文字识别、转 Word 与证件 1:1 拼版。'
+      : '100% on-device offline processing with zero ads and zero forced watermarks.\nScan via camera, gallery, offline OCR, Word (.docx) export, or ID card A4 mode.';
   String get emptyTrySampleBtn =>
       isZh ? '载入倾斜阴影示例，体验自动切边与水印' : 'Load crooked sample to test edge crop & watermark';
 
@@ -55,6 +57,7 @@ class AppStrings {
   String get watermarkOffBadge => isZh ? '无水印' : 'No Watermark';
   String get watermarkOnBadge => isZh ? '自定义水印' : 'Custom Mark';
   String get idCardBadge => isZh ? '证件 1:1' : 'ID 1:1';
+  String get ocrDoneBadge => isZh ? '已识字' : 'OCR';
 
   // Crop screen
   String get cropTitle => isZh ? '调整文档边界' : 'Adjust Document Edges';
@@ -169,6 +172,8 @@ class AppStrings {
   String get addPage => isZh ? '续拍 / 加页' : 'Add Page';
   String get editCrop => isZh ? '重新切边' : 'Re-Crop';
   String get editFilter => isZh ? '滤镜' : 'Filter';
+  String get ocrAction => isZh ? '文字识别' : 'OCR Text';
+  String get ocrAndWordAction => isZh ? '文字识别 / 转 Word' : 'OCR & Word';
   String get watermark => isZh ? '水印' : 'Watermark';
   String get exportBtn => isZh ? '导出 / 分享' : 'Export / Share';
   String get renameDoc => isZh ? '重命名文档' : 'Rename Document';
@@ -181,6 +186,29 @@ class AppStrings {
   String get cancel => isZh ? '取消' : 'Cancel';
   String get confirm => isZh ? '确定' : 'Confirm';
   String get processing => isZh ? '正在本地处理...' : 'Processing locally...';
+
+  // OCR Proofing & Word Conversion
+  String get ocrScreenTitle => isZh ? '离线文字识别与校对' : 'Offline OCR & Proofing';
+  String get ocrRunning => isZh ? '正在纯本地离线识字...' : 'Recognizing text offline...';
+  String ocrBatchProgress(int current, int total) =>
+      isZh ? '正在离线识别第 $current / $total 页...' : 'Offline OCR page $current / $total...';
+  String get ocrAllPagesBtn => isZh ? '识别全部页' : 'OCR All';
+  String get ocrRerunBtn => isZh ? '重新识别' : 'Re-OCR';
+  String get ocrCopyAllBtn => isZh ? '复制全文' : 'Copy';
+  String get ocrCopiedNotice => isZh ? '已复制识别文字到剪贴板' : 'Copied recognized text to clipboard';
+  String get ocrExportWordBtn => isZh ? '导出 Word' : 'Export Word';
+  String get ocrExportTxtBtn => isZh ? 'TXT' : 'TXT';
+  String get ocrTogglePreview => isZh ? '显隐原图对照' : 'Toggle image';
+  String get ocrTapBlockHint =>
+      isZh ? '点击图中文字框可高亮定位，下方文字可直接编辑' : 'Tap text boxes above to highlight; edit freely below';
+  String get ocrEditorHint =>
+      isZh ? '点击「重新识别」提取本页文字，或在此手动输入 / 修改...' : 'Tap Re-OCR to extract text, or edit directly here...';
+  String ocrCharCount(int n) => isZh ? '$n 字' : '$n chars';
+  String get ocrEmptyResult =>
+      isZh ? '本页未检测到明显文字，可尝试切换高清滤镜后重新识别' : 'No text detected on this page. Try another filter and re-run OCR.';
+  String get ocrUnavailableWeb =>
+      isZh ? '纯离线中英文 OCR 引擎内置于 Android / iOS 手机端 App；网页预览暂不可用。' : 'On-device offline OCR runs in the Android & iOS apps (unavailable in Web preview).';
+  String get ocrSavedHint => isZh ? '已本地保存，支持首页全文搜索' : 'Saved locally & indexed for search';
 
   // ID Card Combo
   String get idCardTitle => isZh ? '证件正反面 A4 1:1 拼版' : 'ID Card 1:1 A4 Combo';
@@ -198,9 +226,18 @@ class AppStrings {
   String get exportTitle => isZh ? '导出与分享' : 'Export & Share';
   String get exportFormat => isZh ? '导出格式' : 'Format';
   String get formatPdf => isZh ? '多页 PDF' : 'Multi-page PDF';
+  String get formatDocx => isZh ? 'Word (.docx)' : 'Word (.docx)';
+  String get formatTxt => isZh ? '纯文本 (.txt)' : 'Plain Text (.txt)';
   String get formatLongImg => isZh ? '拼接长图' : 'Long Image';
   String get formatJpg => isZh ? '高清 JPG' : 'HD JPG';
   String get formatPng => isZh ? '无损 PNG' : 'Lossless PNG';
+  String get docxModeLabel => isZh ? 'Word 排版模式' : 'Word Layout Mode';
+  String get docxModeEditable => isZh ? '智能可编辑排版' : 'Editable Layout';
+  String get docxModeImageText => isZh ? '原图 + 文字对照' : 'Image + Text';
+  String get docxModeEditableDesc =>
+      isZh ? '自动还原标题、段落、对齐与多列表格，WPS / Word 打开直接编辑' : 'Reconstructs headings, paragraphs, alignments & tables for direct editing';
+  String get docxModeImageTextDesc =>
+      isZh ? '每页上方保留清晰扫描原图，下方附带可编辑文字，适合绘本/证书/图章页' : 'Keeps crisp scan image on top with editable text below';
   String get pdfSize => isZh ? 'PDF 纸张尺寸' : 'PDF Page Size';
   String get pdfMargin => isZh ? '页边距' : 'Margins';
   String get marginNone => isZh ? '无边距' : 'None';
@@ -225,8 +262,8 @@ class AppStrings {
   String get settingsTitle => isZh ? '设置与隐私审计' : 'Settings & Privacy';
   String get privacyAuditHeader => isZh ? '零广告 · 零网络权限承诺' : 'Zero-Ad & Offline Guarantee';
   String get privacyAuditBody => isZh
-      ? '• Android 正式版清单不申请 INTERNET 权限\n• 零广告 SDK、零埋点分析、零云端上传\n• 默认导出 100% 无水印，绝不植入软件 Logo\n• 所有扫描件与自定义水印模板仅保存在你的手机本地'
-      : '• Release Android manifest requests ZERO INTERNET permission\n• Zero ad SDKs, zero analytics, zero cloud uploads\n• Default exports are 100% watermark-free with zero app branding\n• All scans and custom watermark templates stay strictly on-device';
+      ? '• Android 正式版清单不申请 INTERNET 权限（离线 OCR 与 Word 生成均 100% 端侧运行）\n• 零广告 SDK、零埋点分析、零云端上传\n• 默认导出 100% 无水印，绝不植入软件 Logo\n• 所有扫描件、识别文字与自定义水印模板仅保存在你的手机本地'
+      : '• Release Android manifest requests ZERO INTERNET permission (OCR & Word export run 100% on-device)\n• Zero ad SDKs, zero analytics, zero cloud uploads\n• Default exports are 100% watermark-free with zero app branding\n• All scans, OCR text, and custom watermark templates stay strictly on-device';
   String get languageLabel => isZh ? '界面语言 (中英双语)' : 'Language (Bilingual)';
   String get languageSystem => isZh ? '跟随系统' : 'Auto';
   String get themeLabel => isZh ? '外观主题' : 'Appearance';

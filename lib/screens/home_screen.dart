@@ -17,6 +17,7 @@ import 'document_detail_screen.dart';
 import 'enhance_screen.dart';
 import 'export_sheet.dart';
 import 'id_card_screen.dart';
+import 'ocr_proofing_screen.dart';
 import 'settings_screen.dart';
 import 'watermark_studio_screen.dart';
 
@@ -546,6 +547,14 @@ class _HomeScreenState extends State<HomeScreen> {
                             document: doc,
                             strings: s,
                             onTap: () => _openDocument(doc),
+                            onOcr: () => Navigator.of(context).push(
+                              MaterialPageRoute(
+                                builder: (_) => OcrProofingScreen(
+                                  documentId: doc.id,
+                                  controller: widget.controller,
+                                ),
+                              ),
+                            ),
                             onExport: () => showExportSheet(
                               context: context,
                               document: doc,

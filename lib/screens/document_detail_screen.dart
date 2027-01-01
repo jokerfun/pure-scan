@@ -14,6 +14,7 @@ import '../widgets/watermark_preview_overlay.dart';
 import 'crop_screen.dart';
 import 'enhance_screen.dart';
 import 'export_sheet.dart';
+import 'ocr_proofing_screen.dart';
 import 'watermark_studio_screen.dart';
 
 const _uuid = Uuid();
@@ -43,6 +44,19 @@ class _DocumentDetailScreenState extends State<DocumentDetailScreen> {
   void dispose() {
     _pageController.dispose();
     super.dispose();
+  }
+
+  Future<void> _openOcrProofing(ScanDocument doc) async {
+    if (doc.pages.isEmpty) return;
+    await Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => OcrProofingScreen(
+          documentId: doc.id,
+          controller: widget.controller,
+          initialPageIndex: _currentIndex.clamp(0, doc.pages.length - 1),
+        ),
+      ),
+    );
   }
 
   Future<void> _openWatermarkStudio(ScanDocument doc) async {
@@ -101,6 +115,7 @@ class _DocumentDetailScreenState extends State<DocumentDetailScreen> {
       adjustments: enhanceRes.adjustments,
       width: enhanceRes.width,
       height: enhanceRes.height,
+      clearOcr: true,
     );
     await widget.controller.replacePageInDocument(doc.id, idx, updatedPage);
     if (enhanceRes.watermark != doc.watermark) {
@@ -586,40 +601,60 @@ class _DocumentDetailScreenState extends State<DocumentDetailScreen> {
                 top: false,
                 child: Container(
                   padding:
-                      const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
+                      const EdgeInsets.symmetric(horizontal: 4, vertical: 8),
                   decoration: BoxDecoration(
                     color: cs.surface,
                     border: Border(top: BorderSide(color: cs.outlineVariant)),
                   ),
                   child: Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceAround,
                     children: [
-                      _BottomAction(
-                        key: const Key('detail_add_page_btn'),
-                        icon: Icons.add_a_photo_outlined,
-                        label: s.addPage,
-                        onTap: () => _addPageFlow(doc),
+                      Expanded(
+                        child: _BottomAction(
+                          key: const Key('detail_add_page_btn'),
+                          icon: Icons.add_a_photo_outlined,
+                          label: s.addPage,
+                          onTap: () => _addPageFlow(doc),
+                        ),
                       ),
-                      _BottomAction(
-                        key: const Key('detail_recrop_btn'),
-                        icon: Icons.crop_rotate_rounded,
-                        label: s.editCrop,
-                        onTap: () => _reCropCurrentPage(doc),
+                      Expanded(
+                        child: _BottomAction(
+                          key: const Key('detail_recrop_btn'),
+                          icon: Icons.crop_rotate_rounded,
+                          label: s.editCrop,
+                          onTap: () => _reCropCurrentPage(doc),
+                        ),
                       ),
-                      _BottomAction(
-                        key: const Key('detail_filter_btn'),
-                        icon: Icons.auto_fix_high_outlined,
-                        label: s.editFilter,
-                        onTap: () => _reFilterCurrentPage(doc),
+                      Expanded(
+                        child: _BottomAction(
+                          key: const Key('detail_filter_btn'),
+                          icon: Icons.auto_fix_high_outlined,
+                          label: s.editFilter,
+                          onTap: () => _reFilterCurrentPage(doc),
+                        ),
                       ),
-                      _BottomAction(
-                        key: const Key('detail_watermark_btn'),
-                        icon: doc.watermark.isActive
-                            ? Icons.branding_watermark_rounded
-                            : Icons.branding_watermark_outlined,
-                        label: s.watermark,
-                        highlight: doc.watermark.isActive,
-                        onTap: () => _openWatermarkStudio(doc),
+                      Expanded(
+                        child: _BottomAction(
+                          key: const Key('detail_ocr_btn'),
+                          icon: Icons.text_fields_rounded,
+                          label: s.ocrAction,
+                          accentColor: doc.pages[safeIndex].hasOcrText
+                              ? cs.primary
+                              : null,
+                          onTap: () => _openOcrProofing(doc),
+                        ),
+                      ),
+                      Expanded(
+                        child: _BottomAction(
+                          key: const Key('detail_watermark_btn'),
+                          icon: doc.watermark.isActive
+                              ? Icons.branding_watermark_rounded
+                              : Icons.branding_watermark_outlined,
+                          label: s.watermark,
+                          accentColor: doc.watermark.isActive
+                              ? const Color(0xFFDC2626)
+                              : null,
+                          onTap: () => _openWatermarkStudio(doc),
+                        ),
                       ),
                     ],
                   ),
@@ -639,23 +674,23 @@ class _BottomAction extends StatelessWidget {
     required this.icon,
     required this.label,
     required this.onTap,
-    this.highlight = false,
+    this.accentColor,
   });
 
   final IconData icon;
   final String label;
   final VoidCallback onTap;
-  final bool highlight;
+  final Color? accentColor;
 
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
-    final color = highlight ? const Color(0xFFDC2626) : cs.onSurface;
+    final color = accentColor ?? cs.onSurface;
     return InkWell(
       borderRadius: BorderRadius.circular(10),
       onTap: onTap,
       child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
@@ -663,8 +698,10 @@ class _BottomAction extends StatelessWidget {
             const SizedBox(height: 4),
             Text(
               label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
               style: TextStyle(
-                fontSize: 11.5,
+                fontSize: 11,
                 fontWeight: FontWeight.w600,
                 color: color,
               ),
