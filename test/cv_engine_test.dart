@@ -891,6 +891,110 @@ void main() {
         );
       }
     });
+
+    test('16. Chinese ID card (cool gray + guilloché + emblem) on stained woven beige tablecloth', () {
+      // Mirrors real-world Chinese Resident ID card back on a stained woven beige tablecloth:
+      // nearly identical luminance (ΔL ≈ 4), subtle cool-vs-warm chroma step, fine guilloché
+      // waves inside the card, red national emblem, black text, white privacy strip, and nearby
+      // stains + cast hand shadow on the cloth that previously caused outward tablecloth bloat!
+      final card = img.Image(width: 360, height: 568);
+      for (var y = 0; y < card.height; y++) {
+        for (var x = 0; x < card.width; x++) {
+          final wave = (math.sin(x * 0.28 + y * 0.14) * 4.0 +
+                  math.cos(x * 0.18 - y * 0.26) * 4.0)
+              .round();
+          card.setPixelRgba(
+            x,
+            y,
+            (174 + wave).clamp(0, 255),
+            (175 + wave).clamp(0, 255),
+            (173 + wave).clamp(0, 255),
+            255,
+          );
+        }
+      }
+      // Red national emblem in upper-right corner
+      img.fillCircle(
+        card,
+        x: 266,
+        y: 82,
+        radius: 46,
+        color: img.ColorRgb8(204, 72, 52),
+      );
+      // Bold vertical black title lines ("居民身份证" / "中华人民共和国")
+      for (var y = 165; y < 485; y += 44) {
+        img.fillRect(
+          card,
+          x1: 215,
+          y1: y,
+          x2: 248,
+          y2: y + 26,
+          color: img.ColorRgb8(36, 36, 34),
+        );
+        img.fillRect(
+          card,
+          x1: 274,
+          y1: y + 12,
+          x2: 304,
+          y2: y + 34,
+          color: img.ColorRgb8(42, 42, 40),
+        );
+      }
+      // White paper privacy strip over lower-left issuer/validity region
+      img.fillRect(
+        card,
+        x1: 24,
+        y1: 230,
+        x2: 112,
+        y2: 470,
+        color: img.ColorRgb8(212, 210, 206),
+      );
+
+      const gt = ScanQuad(
+        topLeft: Point2D(0.14, 0.13),
+        topRight: Point2D(0.75, 0.11),
+        bottomRight: Point2D(0.78, 0.86),
+        bottomLeft: Point2D(0.13, 0.87),
+      );
+      final scene = _renderSyntheticScene(
+        card: card,
+        w: 660,
+        h: 900,
+        targetQuad: gt,
+        deskColor: (r: 170, g: 162, b: 138),
+        roundedCardCorners: true,
+        wovenClothTexture: true,
+        addTableclothStains: true,
+        contactShadowStrength: 10.0,
+      );
+      // Add extra stains close to right & bottom card edges + subtle cast hand shadow below
+      img.fillCircle(
+        scene,
+        x: (660 * 0.83).round(),
+        y: (900 * 0.50).round(),
+        radius: 8,
+        color: img.ColorRgb8(66, 52, 34),
+      );
+      img.fillCircle(
+        scene,
+        x: (660 * 0.53).round(),
+        y: (900 * 0.90).round(),
+        radius: 7,
+        color: img.ColorRgb8(70, 56, 36),
+      );
+
+      for (final prefCard in [false, true]) {
+        final detected =
+            DocumentEdgeDetector.detect(scene, preferCardRatio: prefCard);
+        _expectQuadClose(
+          detected,
+          gt,
+          maxCornerError: 0.045,
+          scenario:
+              'Chinese ID Card on Stained Woven Tablecloth (preferCardRatio=$prefCard)',
+        );
+      }
+    });
   });
 
   group('DocumentFilters', () {

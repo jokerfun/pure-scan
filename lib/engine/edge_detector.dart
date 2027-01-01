@@ -164,7 +164,8 @@ class DocumentEdgeDetector {
     // Outer-Boundary Preference: if a high-scoring valid candidate strictly encloses
     // a smaller inner high-contrast box (e.g. colored title banner, half-cover split by
     // a desk-colored stripe, magnetic stripe, or printed table), prefer the true physical
-    // outer perimeter!
+    // outer perimeter — ONLY when the newly enclosed ring actually contains real foreground
+    // (preventing tight cards from bloating onto empty tablecloth!).
     final bestArea = best.quad.normalizedArea;
     for (final cand in [...refinedPool.skip(1), ...expandedPool, ...scored.take(40)]) {
       if (cand.score < best.score * 0.72) continue;
@@ -174,6 +175,14 @@ class DocumentEdgeDetector {
       if (ratio < 1.08 || ratio > 5.5) continue;
       if (_countBorderEdges(cand.quad) > _countBorderEdges(best.quad)) continue;
       if (_quadEncloses(cand.quad, best.quad)) {
+        if (feat.scoreOtsu >= 14.0 || feat.borderTexMedian >= 2.2) {
+          final isSmoothContactShadowCard = feat.borderTexMedian < 2.2 &&
+              _hasContinuousContactShadow(cand.quad, feat);
+          if (!isSmoothContactShadowCard) {
+            final ringFg = _addedRingForegroundRatio(cand.quad, best.quad, feat);
+            if (ringFg < 0.36) continue;
+          }
+        }
         final refinedOuter = _refineQuadByLineFitting(cand.quad, feat);
         if (refinedOuter != null) {
           final rScore =
@@ -192,15 +201,119 @@ class DocumentEdgeDetector {
     return best.quad.clamp();
   }
 
+  /// Fraction of pixels in the added ring (`outer \ inner`) that belong to foreground.
+  /// High (~0.70-0.95) when `outer` recovers a clipped book/card margin; near-zero (~0.05-0.15)
+  /// when `outer` merely bloats a tight card out onto empty desk/tablecloth.
+  static double _addedRingForegroundRatio(
+    ScanQuad outer,
+    ScanQuad inner,
+    _ImageFeatures feat,
+  ) {
+    final w = feat.w;
+    final h = feat.h;
+    final oc = outer.corners.map((p) => Point2D(p.x * (w - 1), p.y * (h - 1))).toList();
+    final ic = inner.corners.map((p) => Point2D(p.x * (w - 1), p.y * (h - 1))).toList();
+
+    bool pointInPoly(double x, double y, List<Point2D> poly) {
+      for (var i = 0; i < 4; i++) {
+        final a = poly[i];
+        final b = poly[(i + 1) % 4];
+        if ((b.x - a.x) * (y - a.y) - (b.y - a.y) * (x - a.x) < 0) {
+          return false;
+        }
+      }
+      return true;
+    }
+
+    var minX = w - 1, maxX = 0, minY = h - 1, maxY = 0;
+    for (final p in oc) {
+      if (p.x.floor() < minX) minX = p.x.floor().clamp(0, w - 1);
+      if (p.x.ceil() > maxX) maxX = p.x.ceil().clamp(0, w - 1);
+      if (p.y.floor() < minY) minY = p.y.floor().clamp(0, h - 1);
+      if (p.y.ceil() > maxY) maxY = p.y.ceil().clamp(0, h - 1);
+    }
+
+    final scoreField = feat.scoreDev;
+    final fgThresh = feat.scoreFgThresh;
+    var ringTotal = 0;
+    var ringFg = 0;
+    for (var y = minY; y <= maxY; y += 2) {
+      final row = y * w;
+      for (var x = minX; x <= maxX; x += 2) {
+        final xd = x.toDouble();
+        final yd = y.toDouble();
+        if (pointInPoly(xd, yd, oc) && !pointInPoly(xd, yd, ic)) {
+          ringTotal++;
+          if (scoreField[row + x] >= fgThresh) {
+            ringFg++;
+          }
+        }
+      }
+    }
+    if (ringTotal < 12) return 0.0;
+    return ringFg / ringTotal;
+  }
+
+  static bool _hasContinuousContactShadow(ScanQuad quad, _ImageFeatures feat) {
+    final w = feat.w;
+    final h = feat.h;
+    final cornersPx =
+        quad.corners.map((p) => Point2D(p.x * (w - 1), p.y * (h - 1))).toList();
+    final qCx = cornersPx.fold<double>(0, (s, p) => s + p.x) * 0.25;
+    final qCy = cornersPx.fold<double>(0, (s, p) => s + p.y) * 0.25;
+    final valleyThresh = math.max(3.2, feat.borderTexMedian * 2.2);
+
+    var sumCov = 0.0;
+    var minCov = 1.0;
+    for (var i = 0; i < 4; i++) {
+      final a = cornersPx[i];
+      final b = cornersPx[(i + 1) % 4];
+      final dx = b.x - a.x;
+      final dy = b.y - a.y;
+      final len = math.max(1.0, math.sqrt(dx * dx + dy * dy));
+      var nx = dy / len;
+      var ny = -dx / len;
+      if (((a.x + b.x) * 0.5 - qCx) * nx + ((a.y + b.y) * 0.5 - qCy) * ny < 0) {
+        nx = -nx;
+        ny = -ny;
+      }
+      const samples = 24;
+      var hits = 0;
+      for (var s = 0; s < samples; s++) {
+        final t = 0.12 + 0.76 * (s / (samples - 1));
+        final px = a.x + dx * t;
+        final py = a.y + dy * t;
+        var bestVal = 0.0;
+        for (var off = -2; off <= 2; off++) {
+          final sx = (px + nx * off).round().clamp(1, w - 2);
+          final sy = (py + ny * off).round().clamp(1, h - 2);
+          final v = feat.shadowValley[sy * w + sx];
+          if (v > bestVal) bestVal = v;
+        }
+        if (bestVal >= valleyThresh) hits++;
+      }
+      final cov = hits / samples;
+      sumCov += cov;
+      if (cov < minCov) minCov = cov;
+    }
+    return (sumCov * 0.25) >= 0.52 && minCov >= 0.32;
+  }
+
   static int _countBorderEdges(ScanQuad quad) {
     var count = 0;
     for (var i = 0; i < 4; i++) {
       final a = quad.corners[i];
       final b = quad.corners[(i + 1) % 4];
+      final mx = (a.x + b.x) * 0.5;
+      final my = (a.y + b.y) * 0.5;
       final nearBorder = (a.x < 0.018 && b.x < 0.018) ||
           (a.x > 0.982 && b.x > 0.982) ||
           (a.y < 0.018 && b.y < 0.018) ||
-          (a.y > 0.982 && b.y > 0.982);
+          (a.y > 0.982 && b.y > 0.982) ||
+          ((a.x < 0.008 || b.x < 0.008) && mx < 0.022) ||
+          ((a.x > 0.992 || b.x > 0.992) && mx > 0.978) ||
+          ((a.y < 0.008 || b.y < 0.008) && my < 0.022) ||
+          ((a.y > 0.992 || b.y > 0.992) && my > 0.978);
       if (nearBorder) count++;
     }
     return count;
@@ -432,14 +545,18 @@ class DocumentEdgeDetector {
     // color distance for scoring so out-of-focus smooth desk patches never trigger false outFg!
     final deskDev = Float32List(n);
     final borderHasTexture = borderTex.median >= 2.2;
+    final texDeadzone = math.max(1.0, borderTex.mad * 1.45);
     for (var i = 0; i < n; i++) {
       var d = bgColorDist[i];
       if (borderHasTexture && !isColorSeparated) {
         final deficit = borderTex.median - texMap[i];
-        // Only treat pixels noticeably smoother than the border desk as smooth-card evidence.
-        if (deficit > math.max(0.9, borderTex.mad * 1.15)) {
+        // Continuous smooth deadzone (zero step cliff): natural border weave fluctuations
+        // (<= 1.45*MAD) stay at 0 without causing threshold jumps across exposure changes,
+        // while smooth plastic/paper cards still reach strong foreground scores.
+        if (deficit > texDeadzone) {
+          final excess = deficit - texDeadzone;
           final normSmooth =
-              (deficit / math.max(1.5, borderTex.median)) * 88.0;
+              (excess / math.max(1.5, borderTex.median - texDeadzone)) * 96.0;
           if (normSmooth > d) d = normSmooth;
         }
       }
@@ -454,9 +571,14 @@ class DocumentEdgeDetector {
     final borderScoreNoise = isColorSeparated
         ? _computeBorderPercentile(bgColorDistFine, w, h, 0.82)
         : borderDeskNoise;
-    final scoreFgThresh = math
-        .max(6.5, math.min(scoreOtsu * 0.55, borderScoreNoise * 2.15))
-        .clamp(6.5, 36.0);
+    // Ensure scoreFgThresh never drops below the desk border's own 80th-percentile noise
+    // on textured tablecloths, while staying sensitive on clean smooth desks.
+    final rawFgThresh =
+        math.max(6.5, math.min(scoreOtsu * 0.55, borderScoreNoise * 2.15));
+    final noiseProtectedThresh = !isColorSeparated && borderHasTexture
+        ? math.max(rawFgThresh, math.min(scoreOtsu * 0.92, borderScoreNoise * 1.15))
+        : rawFgThresh;
+    final scoreFgThresh = noiseProtectedThresh.clamp(6.5, 42.0);
 
     // Illumination-normalized luminance for shadow-heavy paper sheets.
     final normGray = _computeLocallyNormalizedGray(grayBlur, w, h);
@@ -702,8 +824,8 @@ class DocumentEdgeDetector {
               0.30 * dr * dr +
                   0.50 * dg * dg +
                   0.20 * db * db +
-                  0.45 * dRG * dRG +
-                  0.45 * dBY * dBY,
+                  0.65 * dRG * dRG +
+                  0.85 * dBY * dBY,
             )
             .clamp(0.0, 255.0);
       }
@@ -755,12 +877,16 @@ class DocumentEdgeDetector {
     final w = feat.w;
     final h = feat.h;
     final otsu = feat.deskOtsu;
-    final noiseFloor = math.max(6.5, feat.borderDeskNoise * 2.1);
+    final bn = feat.borderDeskNoise;
+    // Dense threshold ladder spanning both clean borders and noisy woven tablecloths
+    // so cards sitting just above borderDeskNoise never fall into a threshold dead-zone!
     final thresholds = <double>{
-      noiseFloor,
-      math.max(14.0, feat.borderDeskNoise * 2.65),
-      math.max(18.0, otsu * 0.52),
-      math.max(24.0, otsu),
+      math.max(6.5, bn * 1.25),
+      math.max(10.0, bn * 1.60),
+      math.max(14.0, bn * 2.10),
+      math.max(18.0, otsu * 0.55),
+      math.max(22.0, otsu),
+      math.max(26.0, (otsu + bn * 1.5) * 0.5),
     };
 
     final quads = <ScanQuad>[];
@@ -778,8 +904,9 @@ class DocumentEdgeDetector {
       quads.addAll(_extractQuadsFromComponents(solid, w, h, maxComponents: 5));
 
       // Banner-bridging pass: bridges desk-colored horizontal/vertical banners inside
-      // book covers or forms (up to ~18px wide) so the full document stays one component!
-      if (thresh >= 18.0) {
+      // color-separated book covers/forms (skipped on low-color textured tablecloths so
+      // nearby stains on the cloth are never merged into a card!).
+      if (feat.isColorSeparated && thresh >= 18.0) {
         var bridged = mask;
         for (var k = 0; k < 4; k++) {
           bridged = _dilate3x3(bridged, w, h);
@@ -789,6 +916,29 @@ class DocumentEdgeDetector {
           bridged = _erode3x3(bridged, w, h);
         }
         quads.addAll(_extractQuadsFromComponents(bridged, w, h, maxComponents: 3));
+      }
+    }
+
+    // Pure chroma/color pass when texture map was mixed into deskDev: catches neutral
+    // white/gray ID cards sitting on warm yellow-beige tablecloths cleanly via chroma step!
+    if (!feat.isColorSeparated && feat.borderTexMedian >= 2.2) {
+      final cOtsu = _computeOtsuThreshold(feat.bgColorDist);
+      final cBorder = _computeBorderPercentile(feat.bgColorDist, w, h, 0.85);
+      for (final ct in <double>{
+        math.max(10.0, cBorder * 1.25),
+        math.max(14.0, cBorder * 1.60),
+        math.max(14.0, cOtsu),
+      }) {
+        final mask = Uint8List(w * h);
+        for (var i = 0; i < mask.length; i++) {
+          mask[i] = feat.bgColorDist[i] >= ct ? 1 : 0;
+        }
+        final solid = _morphOpen(
+          _fillHolesFromBorder(_morphClose(mask, w, h), w, h),
+          w,
+          h,
+        );
+        quads.addAll(_extractQuadsFromComponents(solid, w, h, maxComponents: 4));
       }
     }
     return quads;
